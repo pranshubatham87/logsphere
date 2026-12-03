@@ -1,0 +1,13 @@
+{
+  "name": "@logsphere/sdk",
+  "version": "0.1.0",
+  "description": "Non-blocking, bounded, retrying log shipper for LogSphere. No runtime dependencies.",
+  "type": "module",
+  "main": "src/index.js",
+  "types": "src/index.d.ts",
+  "exports": { ".": { "types": "./src/index.d.ts", "default": "./src/index.js" } },
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node --test test/*.test.js" },
+  "license": "UNLICENSED",
+  "private": true
+}

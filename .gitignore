@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+data/
+*.db
+*.db-wal
+*.db-shm
+.env
+secrets/
+
+node_modules/
+web/dist/
+scripts/loadtest/.state/
+scripts/loadtest/results/

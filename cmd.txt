@@ -1,0 +1,278 @@
+LOGSPHERE - ALL COMMANDS
+========================
+Run everything from the repository root (the folder that contains this file) unless a line says otherwise.
+Commands are for Windows PowerShell. "BASH:" lines are for Git Bash / Linux / macOS.
+Ports: control plane 8000, ingestion 8001, query 8002 (+ usage API), alerting 8003, dashboard dev server 5173.
+
+
+1. PREREQUISITES (one time)
+---------------------------
+Python 3.12 (the version everything was tested on), uv, Node.js 20 or newer (tested on Node 26).
+
+    uv --version
+    node --version
+
+Install the Python dependencies (creates .venv):
+
+    uv sync --all-extras
+
+
+2. ENVIRONMENT VARIABLES (every terminal that starts a service or runs a script)
+-------------------------------------------------------------------------------
+Only two are required for local development. The secret key must be at least 32 characters.
+Data files are created in ./data automatically (metadata.db, broker.db, logs.db).
+
+    $env:LOGSPHERE_ENV = "development"
+    $env:LOGSPHERE_SECRET_KEY = "a-local-dev-secret-key-at-least-32-chars-long"
+
+BASH:
+    export LOGSPHERE_ENV=development
+    export LOGSPHERE_SECRET_KEY="a-local-dev-secret-key-at-least-32-chars-long"
+
+Use the SAME secret key for every service. Changing it later invalidates all keys, sessions and tokens.
+Without LOGSPHERE_ENV=development the app runs in "production" mode and refuses to start on local SQLite.
+All other settings (ports, limits, SMTP, Kafka, ClickHouse...) are in logsphere/common/config.py, prefix LOGSPHERE_.
+
+
+3. CREATE THE DATABASE (once, and after wiping ./data)
+------------------------------------------------------
+    uv run --no-sync python -m logsphere init-db
+
+
+4. START THE SERVICES (five terminals, each with the two variables from section 2)
+----------------------------------------------------------------------------------
+    uv run --no-sync python -m logsphere control-plane
+    uv run --no-sync python -m logsphere ingestion
+    uv run --no-sync python -m logsphere query
+    uv run --no-sync python -m logsphere alerting
+    uv run --no-sync python -m logsphere worker
+
+The worker processes the queue, counts usage, evaluates alerts, delivers notifications and cleans up old data.
+Without the worker nothing becomes searchable.
+
+Optional flags: --host 127.0.0.1 --port N (APIs), --metrics-port 9100 (worker only).
+
+Check that they are up:
+
+    curl http://127.0.0.1:8000/health/ready
+    curl http://127.0.0.1:8001/health/ready
+    curl http://127.0.0.1:8002/health/ready
+    curl http://127.0.0.1:8003/health/ready
+
+Stop a service with Ctrl+C in its terminal.
+
+
+5. TRY IT
+---------
+End-to-end demo (registers a user, creates an org/project/key, sends 2 logs, searches them):
+
+    uv run --no-sync python scripts/demo.py
+
+Control plane API docs (development mode only): http://127.0.0.1:8000/docs
+
+
+6. DASHBOARD (web/)
+-------------------
+    cd web
+    npm install
+    npm run dev            # http://127.0.0.1:5173  (proxies /control -> 8000, /query -> 8002, /alerts -> 8003)
+    npm test               # unit tests (mocked, no backend needed)
+    npx tsc --noEmit       # type check
+    npm run build          # production bundle in web/dist
+    cd ..
+
+The dashboard keeps tokens in memory only: reloading the page signs you out (by design, see web/README.md).
+
+
+7. TESTS
+--------
+Python, everything (about 10 minutes, uses real processes; needs ~1 GB free RAM):
+
+    uv run --no-sync pytest tests -q
+
+One area at a time (faster):
+
+    uv run --no-sync pytest tests/ingestion -q
+    uv run --no-sync pytest tests/processing tests/storage tests/broker -q
+    uv run --no-sync pytest tests/control_plane -q       # about 4 minutes
+    uv run --no-sync pytest tests/alerting tests/notifications -q
+    uv run --no-sync pytest tests/query tests/usage -q
+    uv run --no-sync pytest tests/sdk tests/common tests/runtime -q
+    uv run --no-sync pytest tests/e2e tests/e2e2 -q      # real processes, about 6 minutes
+    uv run --no-sync pytest tests/review tests/review2 -q
+
+Dashboard and Node SDK:
+
+    cd web; npm test; cd ..
+    cd sdks/nodejs; node --test test/*.test.js; cd ../..
+
+Tests against REAL PostgreSQL / Redis / ClickHouse / Kafka (skipped unless the URL variables are set;
+the PostgreSQL test DROPS TABLES, use a disposable database):
+
+    $env:LOGSPHERE_TEST_POSTGRES_URL   = "postgresql+asyncpg://user:pass@127.0.0.1:5432/testdb"
+    $env:LOGSPHERE_TEST_REDIS_URL      = "redis://127.0.0.1:6379/0"
+    $env:LOGSPHERE_TEST_CLICKHOUSE_URL = "<url of a ClickHouse test database>"
+    $env:LOGSPHERE_TEST_KAFKA_URL      = "127.0.0.1:9092"
+    $env:LOGSPHERE_TEST_KAFKA_TOPIC    = "<test topic name, see tests/integration/test_kafka_real.py>"
+    uv run --no-sync pytest tests/integration tests/storage tests/ratelimit tests/broker -q
+    uv run --no-sync pytest tests/control_plane/test_database.py -q          # PostgreSQL concurrency test
+
+
+8. LOAD TESTING WITH AUTOCANNON (scripts/loadtest/)
+---------------------------------------------------
+LOCAL USE ONLY. The scripts refuse any non-local address unless you add --allow-remote.
+Never point them at a real customer system.
+
+8.1 One-time install of autocannon (needs network access):
+
+    cd scripts/loadtest
+    npm install
+    cd ../..
+
+8.2 Start the five services (section 4), then create test tenants (real accounts, organizations, projects,
+    ingestion keys and tokens; organizations are moved to the "enterprise" plan directly in the database,
+    so run this with the SAME LOGSPHERE_* variables as the services). Registration is throttled to about
+    20 accounts per hour per address, so use 10 tenants at most:
+
+    uv run --no-sync python scripts/loadtest/setup_accounts.py --tenants 4 --plan enterprise
+
+    This writes scripts/loadtest/.state/state.json (contains credentials, git-ignored).
+    Plans cap each tenant (enterprise: 1,000 requests/s, 50,000 events/s), so more tenants = more total load.
+
+8.3 Run one script per service (from the repository root):
+
+    node scripts/loadtest/ingest.mjs      # ingestion: native JSON batches, plus a no-loss check afterwards
+    node scripts/loadtest/otlp.mjs        # ingestion: OpenTelemetry logs (OTLP/HTTP JSON), plus a no-loss check
+    node scripts/loadtest/query.mjs       # query: search / aggregate / fields (run ingest first so there is data)
+    node scripts/loadtest/usage.mjs       # query service: usage API
+    node scripts/loadtest/alerting.mjs    # alerting: list rules/destinations, create+delete rule churn
+    node scripts/loadtest/control.mjs     # control plane: the dashboard's read traffic
+    node scripts/loadtest/users.mjs       # CONCURRENT USERS: writers + searchers + dashboard + viewers at once
+    node scripts/loadtest/run-all.mjs     # all of the above in order
+
+    (also available as: cd scripts/loadtest; npm run ingest | otlp | query | usage | alerting | control | users | all)
+
+8.4 Size of the run (every script accepts the same options):
+
+    --profile smoke      2,000 requests        (default; takes under a minute)
+    --profile load       100,000 requests
+    --profile million    1,000,000 requests
+    --profile stress     5,000,000 requests
+    --amount 3000000     exact number of requests (overrides --profile)
+    --duration 300       run for 300 seconds instead of a request count
+    --connections 24     concurrent connections (see limits below)
+    --tenants 2          use only the first 2 tenants
+    --rate 500           cap total requests per second
+    --batch 50           events per ingestion request (ingest/otlp/users; default 10)
+    --users 200          virtual users (users.mjs only; default 60)
+    --timeout 30         per-request timeout in seconds
+    --help               show the options of that script
+
+    Examples:
+    node scripts/loadtest/ingest.mjs --profile million --connections 24 --batch 20
+    node scripts/loadtest/users.mjs --users 200 --duration 300
+    node scripts/loadtest/query.mjs --profile load --connections 16
+    node scripts/loadtest/run-all.mjs --profile load
+
+8.5 What you get: requests per second, latency (average, p50, p90, p99, p99.9, max), the status code histogram,
+    and a verdict. 429 (rate limit) and 503 (overloaded) are the platform protecting itself and are expected
+    when you push past its limits; unexpected 4xx, 5xx, connection errors and timeouts are printed as FAILURES.
+    ingest.mjs and otlp.mjs then wait for the worker to finish and compare "accepted" with "counted by usage":
+    "every accepted event was processed exactly once" means nothing was lost or duplicated.
+    JSON results are saved in scripts/loadtest/results/. Percentiles of a chunked run are the worst chunk.
+
+8.6 Limits you will hit on purpose (they are protections, not bugs):
+    - Ingestion allows 32 concurrent requests per client address and 64 in flight in total: the default is
+      24 connections. More connections from one machine mostly produce 429/503.
+    - Each tenant is capped by its plan (see 8.2). Use --tenants to spread load.
+    - The queue (broker backlog) holds 100,000 messages by default and one tenant may use half of it;
+      when full, ingestion answers 503 until the worker catches up.
+    - A user session token lives 15 minutes; the scripts use personal access tokens or re-login per chunk.
+
+8.7 HONEST EXPECTATIONS ABOUT "MILLIONS OF REQUESTS":
+    Measured on the development machine (4 cores, little free RAM, everything on one box, local SQLite):
+    ingestion about 100-110 requests/s (the SQLite broker does one disk sync per request), queries about 30-45/s,
+    usage/control reads about 60-90/s. At ~100 requests/s, 1,000,000 ingestion requests take close to 3 hours.
+    Million-scale throughput needs the container stack (Kafka, ClickHouse, PostgreSQL, Redis: section 10)
+    and a load generator on a different machine. No production numbers exist yet: run the tests, read the output.
+    Running the five services and autocannon on one small machine makes everything slower and can cause timeouts
+    that come from the machine, not from the code (observed while memory was nearly exhausted).
+
+8.8 Other load tool (Python, ingestion only, with latency percentiles):
+
+    uv run --no-sync python deploy/loadtest/loadtest.py --url http://127.0.0.1:8001 --key "<ingestion key>" --duration 30 --concurrency 16
+
+8.9 Clean up after load tests (deletes ALL local data, including your test tenants; stop the services first):
+
+    Remove-Item -Recurse -Force data, scripts/loadtest/.state, scripts/loadtest/results
+    BASH:  rm -rf data scripts/loadtest/.state scripts/loadtest/results
+
+
+9. DATABASE MIGRATIONS (Alembic)
+--------------------------------
+Use EITHER `init-db` (create_schema) OR migrations for one database, not both.
+
+    $env:LOGSPHERE_DATABASE_URL = "sqlite+aiosqlite:///./data/metadata.db"
+    uv run --no-sync alembic upgrade head          # create/upgrade all tables
+    uv run --no-sync alembic current
+    uv run --no-sync alembic history
+    uv run --no-sync alembic downgrade -1
+    uv run --no-sync alembic revision --autogenerate -m "what changed"
+
+A database created by init-db before migrations existed: `alembic stamp head`, then use migrations from then on.
+Details: logsphere/migrations/MIGRATIONS.md
+
+
+10. CONTAINER STACK (Docker or Podman) - production-style, NOT verified end to end
+---------------------------------------------------------------------------------
+The pieces were tested separately; the whole compose file was never started in the development environment.
+
+    cd deploy
+    copy .env.example .env             # BASH: cp .env.example .env ; then replace every CHANGE_ME
+    cd ../web ; npm ci ; npm run build ; cd ../deploy      # the proxy serves web/dist
+    docker compose --env-file .env build                   # podman compose works too
+    docker compose --env-file .env up -d
+    docker compose --env-file .env --profile monitoring up -d     # add Prometheus, Alertmanager, Grafana
+    docker compose --env-file .env ps
+    docker compose --env-file .env logs -f worker
+    docker compose --env-file .env down                    # keeps data volumes
+    cd ..
+
+Services/ports (bound to 127.0.0.1): edge proxy 8080 (dashboard + /control /query /alerts), control plane 8000,
+ingestion 8001, query 8002, alerting 8003, Prometheus 9090, Grafana 3000.
+
+Static checks of the compose file and monitoring rules:
+
+    python deploy/check_compose.py
+
+Backups (PostgreSQL / ClickHouse), restore tests:
+
+    deploy/backup/restore-test.sh postgres
+    deploy/backup/restore-test.sh clickhouse
+(see deploy/README.md for backup-*.sh / restore-*.sh and the required environment variables)
+
+
+11. SENDING LOGS FROM YOUR OWN CODE
+-----------------------------------
+Python SDK (sdks/python):   from logsphere_sdk import LogSphereClient
+Node SDK   (sdks/nodejs):   import { LogSphereClient } from '@logsphere/sdk'   (see sdks/nodejs/README.md)
+Plain HTTP (get an ingestion key from the dashboard or the control plane API):
+
+    curl -X POST http://127.0.0.1:8001/v1/ingest/logs ^
+      -H "Authorization: Bearer <ingestion key>" -H "Content-Type: application/json" ^
+      -d "{\"environment\":\"production\",\"events\":[{\"level\":\"INFO\",\"message\":\"hello\",\"service\":\"demo\"}]}"
+    (BASH: use \ instead of ^ at the end of lines)
+
+OpenTelemetry: send OTLP/HTTP logs to http://127.0.0.1:8001/v1/ingest/otlp/v1/logs
+with header "Authorization: Bearer <ingestion key>" (and optional X-LogSphere-Environment).
+
+
+12. TROUBLESHOOTING
+-------------------
+- "secret_key must be at least 32 characters" -> set LOGSPHERE_SECRET_KEY (section 2).
+- "production needs a shared rate limiter" / "single-host SQLite" -> you forgot LOGSPHERE_ENV=development.
+- Logs are accepted (202) but never searchable -> the worker is not running or points at a different data folder.
+- 429 or 503 during load tests -> expected protections (section 8.6); lower --connections or add --tenants.
+- "address already in use" -> another copy is running; find it with: netstat -ano | findstr :8001
+- Out of memory / timeouts on a small machine -> stop other programs, run fewer scripts at once, use --profile smoke.
+- Start from scratch -> stop all services, delete the ./data folder, run init-db again.

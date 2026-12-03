@@ -1,0 +1,142 @@
+groups:
+  - name: logsphere-availability
+    rules:
+      - alert: LogSphereProcessDown
+        expr: up{job="logsphere"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.component }} is not answering scrapes"
+          description: "No metrics from {{ $labels.instance }} for 2 minutes."
+
+      - alert: LogSphereNotReady
+        # /health/ready returns 503 when a dependency check (database, broker, store) fails.
+        expr: sum by (service) (increase(logsphere_http_requests_total{route="/health/ready",status="503"}[5m])) > 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.service }} reports not ready"
+          description: "A dependency of {{ $labels.service }} (database, broker or log store) has been failing its readiness check."
+
+  - name: logsphere-pipeline
+    rules:
+      - alert: ConsumerLagHigh
+        expr: max(logsphere_processing_lag_messages) > 50000
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Processing backlog above 50k messages"
+          description: "{{ $value }} published messages are not yet committed. Workers may be slow, blocked or down."
+
+      - alert: ConsumerLagGrowing
+        expr: deriv(logsphere_processing_lag_messages[15m]) > 0 and logsphere_processing_lag_messages > 1000
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "Processing backlog keeps growing"
+          description: "Ingestion is outpacing the workers; lag is {{ $value }} and rising."
+
+      - alert: ProcessingFreshnessSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(logsphere_processing_freshness_seconds_bucket[10m]))) > 60
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "p95 time from accepted to searchable is above 60s"
+
+      - alert: DeadLettersAppearing
+        expr: sum(increase(logsphere_processing_dead_letters_total[15m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Messages are being dead-lettered"
+          description: "{{ $value }} messages went to the dead letter topic in 15 minutes. Inspect logs.ingest.dlq."
+
+      - alert: DeadLettersBurst
+        expr: sum(increase(logsphere_processing_dead_letters_total[10m])) > 100
+        labels: {severity: critical}
+        annotations:
+          summary: "More than 100 dead letters in 10 minutes"
+
+      - alert: ProcessingOutage
+        # kind=outage: dependencies are failing and messages are retried, not lost.
+        expr: sum by (stage) (increase(logsphere_processing_failures_total{kind="outage"}[10m])) > 20
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "Worker failures at stage {{ $labels.stage }} (dependency outage)"
+
+      - alert: ProcessingPartitionsBlocked
+        expr: max(logsphere_processing_blocked_partitions) > 0
+        for: 15m
+        labels: {severity: warning}
+        annotations:
+          summary: "A worker has partitions waiting to retry for 15 minutes"
+
+      - alert: UsageMeteringDropping
+        expr: sum by (outcome) (increase(logsphere_processing_usage_total{outcome=~"dropped_.*"}[30m])) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Usage records are being dropped ({{ $labels.outcome }})"
+          description: "Billing/usage numbers will be too low until this stops."
+
+  - name: logsphere-api
+    rules:
+      - alert: HighServerErrorRate
+        expr: |
+          sum by (service) (rate(logsphere_http_requests_total{status=~"5.."}[5m]))
+            / sum by (service) (rate(logsphere_http_requests_total[5m])) > 0.05
+          and sum by (service) (rate(logsphere_http_requests_total[5m])) > 0.2
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.service }}: more than 5% of requests fail with 5xx"
+
+      - alert: IngestionLatencyHigh
+        expr: |
+          histogram_quantile(0.99, sum by (le) (rate(logsphere_http_request_duration_seconds_bucket{service="ingestion"}[5m]))) > 2
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Ingestion p99 latency above 2s"
+
+      - alert: IngestionRejectingBatches
+        expr: sum by (reason) (rate(logsphere_ingestion_rejected_requests_total{reason=~"broker_unavailable|dependency_unavailable|overloaded|internal"}[5m])) > 0.5
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Ingestion is refusing data ({{ $labels.reason }})"
+
+      - alert: RateLimiterFallbackActive
+        expr: increase(logsphere_ingestion_rate_limiter_fallback_total[10m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Ingestion fell back to its local rate limiter (Redis unavailable)"
+          description: "Quotas are enforced per process, not globally, while Redis is down."
+
+  - name: logsphere-capacity
+    rules:
+      - alert: DiskSpaceLow
+        # node_filesystem_* come from node-exporter (monitoring profile). It reports the
+        # container VM's filesystems, which hold the PostgreSQL, Kafka and ClickHouse volumes.
+        expr: |
+          node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs"}
+            / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs"} < 0.15
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Less than 15% disk space free on {{ $labels.mountpoint }}"
+
+      - alert: DiskWillFillIn24h
+        expr: |
+          predict_linear(node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs"}[6h], 24 * 3600) < 0
+          and node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs"} > 1e9
+        for: 30m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.mountpoint }} is predicted to fill within 24 hours"
+
+      - alert: MemoryLow
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.1
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "Less than 10% memory available"

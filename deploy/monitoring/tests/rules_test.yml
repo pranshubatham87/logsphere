@@ -1,0 +1,95 @@
+rule_files:
+  - ../rules/logsphere.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: dead process and lag
+    interval: 1m
+    input_series:
+      - series: 'up{job="logsphere",component="worker",instance="worker:9100"}'
+        values: "1 1 0 0 0 0 0 0"
+      - series: 'logsphere_processing_lag_messages'
+        values: "100000x20"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: LogSphereProcessDown
+        exp_alerts:
+          - exp_labels: {severity: critical, job: logsphere, component: worker, instance: "worker:9100"}
+            exp_annotations:
+              summary: "worker is not answering scrapes"
+              description: "No metrics from worker:9100 for 2 minutes."
+      - eval_time: 5m
+        alertname: ConsumerLagHigh
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: ConsumerLagHigh
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "Processing backlog above 50k messages"
+              description: "100000 published messages are not yet committed. Workers may be slow, blocked or down."
+
+  - name: dead letters fire once and not on silence
+    interval: 1m
+    input_series:
+      - series: 'logsphere_processing_dead_letters_total{reason="poison"}'
+        values: "0 0 0 5 5 5 5 5"
+      - series: 'logsphere_processing_dead_letters_total{reason="quiet"}'
+        values: "0x7"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: DeadLettersAppearing
+        exp_alerts:
+          - exp_labels: {severity: warning}
+            exp_annotations:
+              summary: "Messages are being dead-lettered"
+              description: "5 messages went to the dead letter topic in 15 minutes. Inspect logs.ingest.dlq."
+
+  - name: server error ratio needs both a ratio and real traffic
+    interval: 1m
+    input_series:
+      - series: 'logsphere_http_requests_total{service="ingestion",status="202",route="/v1/ingest/logs",method="POST"}'
+        values: "0+60x20"
+      - series: 'logsphere_http_requests_total{service="ingestion",status="503",route="/v1/ingest/logs",method="POST"}'
+        values: "0+30x20"
+      - series: 'logsphere_http_requests_total{service="query",status="500",route="/x",method="GET"}'
+        values: "0+1x20"
+      - series: 'logsphere_http_requests_total{service="query",status="200",route="/x",method="GET"}'
+        values: "0+1x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: HighServerErrorRate
+        exp_alerts:
+          - exp_labels: {severity: critical, service: ingestion}
+            exp_annotations:
+              summary: "ingestion: more than 5% of requests fail with 5xx"
+
+  - name: not ready is reported
+    interval: 1m
+    input_series:
+      - series: 'logsphere_http_requests_total{service="ingestion",status="503",route="/health/ready",method="GET"}'
+        values: "0+1x15"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: LogSphereNotReady
+        exp_alerts:
+          - exp_labels: {severity: critical, service: ingestion}
+            exp_annotations:
+              summary: "ingestion reports not ready"
+              description: "A dependency of ingestion (database, broker or log store) has been failing its readiness check."
+
+  - name: disk
+    interval: 1m
+    input_series:
+      - series: 'node_filesystem_avail_bytes{fstype="ext4",mountpoint="/data"}'
+        values: "10000000000x30"
+      - series: 'node_filesystem_size_bytes{fstype="ext4",mountpoint="/data"}'
+        values: "100000000000x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: DiskSpaceLow
+        exp_alerts:
+          - exp_labels: {severity: warning, fstype: ext4, mountpoint: /data}
+            exp_annotations:
+              summary: "Less than 15% disk space free on /data"

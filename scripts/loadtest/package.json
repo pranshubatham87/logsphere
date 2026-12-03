@@ -1,0 +1,22 @@
+{
+  "name": "logsphere-loadtest",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "autocannon load tests for LogSphere (local use only)",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "setup": "uv run --no-sync python setup_accounts.py",
+    "ingest": "node ingest.mjs",
+    "otlp": "node otlp.mjs",
+    "query": "node query.mjs",
+    "usage": "node usage.mjs",
+    "alerting": "node alerting.mjs",
+    "control": "node control.mjs",
+    "users": "node users.mjs",
+    "all": "node run-all.mjs"
+  },
+  "dependencies": {
+    "autocannon": "^9.0.0"
+  }
+}

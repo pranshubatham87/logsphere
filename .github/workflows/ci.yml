@@ -1,0 +1,132 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Read-only token, no secrets anywhere in this file. Passwords below belong to throwaway
+# service containers that exist only for the job.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: "0.13.6"
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@bd01e18f51369d5a26f1651c3cb451d3417e3bba # v6.3.1
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Unit tests (integration tests skip themselves without their services)
+        run: uv run --no-sync pytest -q -m "not integration" -p no:cacheprovider
+
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: unit
+    services:
+      redis:
+        image: redis:7.4.5-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
+      postgres:
+        image: postgres:16.10-alpine
+        env:
+          POSTGRES_PASSWORD: ci-throwaway
+          POSTGRES_DB: logsphere_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 3s --health-retries 10
+      clickhouse:
+        image: clickhouse/clickhouse-server:25.8.9
+        env:
+          CLICKHOUSE_USER: ci
+          CLICKHOUSE_PASSWORD: ci-throwaway
+        ports: ["8123:8123"]
+        options: >-
+          --health-cmd "wget --no-verbose --tries=1 --spider http://127.0.0.1:8123/ping"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    env:
+      LOGSPHERE_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+      LOGSPHERE_TEST_POSTGRES_URL: postgresql+asyncpg://postgres:ci-throwaway@127.0.0.1:5432/logsphere_test
+      LOGSPHERE_TEST_CLICKHOUSE_URL: http://ci:ci-throwaway@127.0.0.1:8123/default
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@bd01e18f51369d5a26f1651c3cb451d3417e3bba # v6.3.1
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Adapters against real Redis, PostgreSQL and ClickHouse
+        run: >-
+          uv run --no-sync pytest -q -m integration -p no:cacheprovider
+          tests/ratelimit tests/storage tests/integration tests/control_plane/test_database.py
+      # Kafka needs its own listener settings, so it runs as a plain container.
+      - name: Start Kafka (single node, KRaft)
+        run: |
+          docker run -d --name kafka -p 19092:9092 --memory 1g \
+            -e KAFKA_HEAP_OPTS="-Xms256m -Xmx512m" -e KAFKA_NODE_ID=1 \
+            -e KAFKA_PROCESS_ROLES=broker,controller \
+            -e KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093 \
+            -e KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://127.0.0.1:19092 \
+            -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+            -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT \
+            -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
+            -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+            -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
+            -e KAFKA_AUTO_CREATE_TOPICS_ENABLE=false -e KAFKA_LOG_CLEANER_DEDUPE_BUFFER_SIZE=8388608 \
+            apache/kafka:3.9.1
+          for i in $(seq 1 40); do
+            docker exec kafka /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1 && break
+            sleep 3
+          done
+      - name: Kafka adapter against real Kafka
+        env:
+          LOGSPHERE_TEST_KAFKA_URL: 127.0.0.1:19092
+        run: uv run --no-sync pytest -q -m integration -p no:cacheprovider tests/integration/test_kafka_real.py
+
+  deploy-config:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Compose policy checks and rendering
+        run: |
+          pip install --disable-pip-version-check pyyaml==6.0.2
+          python deploy/check_compose.py
+          cp deploy/.env.example deploy/.env
+          docker compose --env-file deploy/.env -f deploy/compose.yaml --profile monitoring config -q
+      - name: Prometheus rules and config
+        run: |
+          docker run --rm --entrypoint /bin/promtool -v "$PWD/deploy/monitoring:/m:ro" prom/prometheus:v3.5.0 check rules /m/rules/logsphere.yml
+          docker run --rm --entrypoint /bin/promtool -v "$PWD/deploy/monitoring:/m:ro" prom/prometheus:v3.5.0 test rules /m/tests/rules_test.yml
+          sed 's|__ALERT_WEBHOOK_URL__|http://127.0.0.1:9/x|g' deploy/monitoring/alertmanager.yml > "$RUNNER_TEMP/am.yml"
+          docker run --rm --entrypoint /bin/amtool -v "$RUNNER_TEMP/am.yml:/c.yml:ro" prom/alertmanager:v0.27.0 check-config /c.yml
+      - name: Build the image
+        run: docker build -f deploy/Dockerfile -t logsphere:ci .
+      - name: Image runs as a non-root user
+        run: |
+          test "$(docker run --rm --entrypoint id logsphere:ci -u)" = "10001"
+      - name: Backup and restore round trip
+        run: |
+          chmod +x deploy/backup/*.sh
+          deploy/backup/restore-test.sh postgres
+          deploy/backup/restore-test.sh clickhouse

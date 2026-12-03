@@ -1,0 +1,1629 @@
+# **Engineering Blueprint: Multi-Tenant Log Management SaaS**
+
+
+
+Architecture proposal
+
+Logs-first platform
+
+
+
+I would design this as a real SaaS product, not as a collection of microservices built merely to demonstrate distributed systems.
+
+Your product's promise should be:
+
+> A developer integrates one SDK or sends logs to one API endpoint. Your platform securely ingests, processes, stores, indexes, searches, and monitors those logs. The developer manages everything through one dashboard.
+
+Let's give the platform a working name: **LogSphere**. We can rename it later.
+
+The architecture will target a growth-stage SaaS platform, initially designed around:
+
+- Multiple organizations and multiple projects per organization.
+- Approximately 1,000 customer organizations as an initial planning target.
+- Bursty ingestion from multiple applications and services.
+- Multiple SDKs and a standard HTTP ingestion API.
+- Independent scaling of ingestion, processing, storage, and querying.
+- Strong tenant isolation.
+- Logs first, with a path to metrics and distributed tracing later.
+
+These are planning assumptions, not throughput guarantees. We will benchmark the actual system before claiming a production capacity.
+
+## **1. Product boundaries: what are we actually building?**
+
+First, establish what LogSphere owns and what the customer owns.
+
+## **Customer responsibilities**
+
+- Install an SDK or configure an HTTP log exporter.
+- Generate and configure an ingestion API key.
+- Decide which application logs to send.
+- Configure field mappings, environments, and alert rules.
+- Choose retention settings within their plan.
+  ## **LogSphere responsibilities**
+- Authenticate and authorize ingestion.
+- Accept and buffer log events.
+- Validate, normalize, and redact data.
+- Process and store logs.
+- Index logs for searching.
+- Enforce tenant quotas and retention.
+- Provide query APIs and a dashboard.
+- Detect configured conditions and deliver alerts.
+- Monitor its own infrastructure.
+
+**Important product boundary:** LogSphere is initially a log-management platform. It should not require customers to install your entire observability stack. They should only need an SDK, an HTTP endpoint, or a compatible log exporter.
+
+Your platform itself will still need an internal monitoring stack to observe its own health.
+
+# **2. High-level architecture**
+
+I recommend a two-plane architecture:
+
+1. **Control Plane:** Customer accounts, organizations, projects, API keys, configurations, billing, and permissions.
+2. **Data Plane:** Log ingestion, buffering, processing, storage, indexing, querying, and alert evaluation.
+
+[Exabyte-Scale Observability: Architecting a Centralized Log Ingestion and Analytics Platform | by Dilip Kumar | Dec, 2025 | Medium](https://images.openai.com/static-rsc-4/C7IjJnrok_1lT4as1_0QQhiNelQj90ePhfKQQ10LdRnD1N3LFsxTcWGpM_Ju-nkTwxtTujFWOAxccWU80bpKs3Dtf73DCBH4EddvQjHM42ajV0SugrGs3HJP6xfjr1-fldmmXa4_Q3xOmj7iR8iwBvwyvjDnHkvn1oCDu4I8-wk?purpose=inline)
+
+[dilipkumar.medium.com](https://dilipkumar.medium.com/exabyte-scale-observability-architecting-a-centralized-log-ingestion-and-analytics-platform-19d29f8b2156?utm_source=chatgpt.com)
+
+Here is the logical architecture:
+
+**Customer applications**
+
+Python · Node.js · Java · Go · .NET · HTTP · OpenTelemetry logs
+
+**Edge and ingestion layer**
+
+API Gateway · Authentication · Rate limiting · Payload validation · Tenant resolution
+
+**Durable event transport**
+
+Kafka-compatible broker · Partitioning · Replication · Consumer groups
+
+**Validation workers**
+
+Schema and payload checks
+
+**Processing workers**
+
+Normalize, enrich, redact
+
+**ClickHouse**
+
+Searchable log events
+
+**Object storage**
+
+Archives and backups
+
+**Query and alerting services**
+
+Search API · Field discovery · Saved queries · Alert evaluation
+
+**LogSphere Web Application**
+
+Log Explorer · Project Overview · Usage · Alerts · Settings
+
+The Control Plane sits alongside this architecture. It provides the authenticated configuration and metadata needed by the Data Plane.
+
+The two planes communicate through authenticated internal APIs and controlled configuration distribution.
+
+## **3. Service boundaries**
+
+Do not begin with 20 microservices. That creates deployment and debugging complexity before you have meaningful traffic.
+
+I recommend a **modular Control Plane application**, with independently deployable Data Plane workers.
+
+### **Control Plane**
+
+| Module        | Responsibility                                |
+| ------------- | --------------------------------------------- |
+| Identity      | Signup, login, sessions, password recovery    |
+| Organization  | Organizations, members, invitations           |
+| Project       | Projects, environments, service registration  |
+| API Key       | Generate, rotate, revoke, verify keys         |
+| Configuration | Field mappings, retention, redaction policies |
+| Usage         | Ingestion volume, storage usage, quotas       |
+| Billing       | Plans, invoices, subscription status          |
+| Audit         | Record security-sensitive customer actions    |
+
+These modules can initially run in one FastAPI application while retaining clear internal boundaries.
+
+### **Data Plane**
+
+| Component                | Responsibility                        | Independently scalable? |
+| ------------------------ | ------------------------------------- | ----------------------- |
+| Ingestion Gateway        | Accept and authenticate log batches   | Yes                     |
+| Processing Workers       | Validate, normalize and redact events | Yes                     |
+| Indexing/Writing Workers | Write batches into ClickHouse         | Yes                     |
+| Query API                | Execute authorized searches           | Yes                     |
+| Alert Evaluator          | Evaluate customer alert rules         | Yes                     |
+| Notification Worker      | Deliver notifications                 | Yes                     |
+| Usage Aggregator         | Aggregate ingestion and storage usage | Yes                     |
+
+A separate service should exist because it has a meaningful scaling, reliability, security, or deployment boundary—not just because its code has a different filename.
+
+# **4. Technology stack**
+
+Here is the stack I would choose for your first serious implementation.
+
+[FastAPI 422? 라우팅 순서부터 확인하기 | dontech](https://images.openai.com/static-rsc-4/Y7GMfkhvXDZkM80YHXEC3HqQPykiOqx_rEyOHtCoiJS-aMEFI0NdaVPJys3SaSCN77c1efQZW-RBtba8W80DlrEy5c5_Vj-izpK6J_-Jd87LwZmPBsoUczE_7NZ9w9KyXe9uUBcFTI0FaKuKHxIS9rMAmsuS3DEO2O0i8y8Axsc?purpose=inline)
+
+**Backend APIs — Python + FastAPI**
+
+Control Plane, ingestion API, query API
+
+[Running Kafka on Production. Apache Kafka is an open-source… | by Pradyumna Khawas | WorkIndia.in | Medium](https://images.openai.com/static-rsc-4/IdgpctULbez35q_RTbMO09b-y6gGSwj0M361O82eRjmf4iacIuOlU2NJe7tJ5nG3ML_-Ramx8HPhw_f2BkJ4-7fTax9B_pG2F5mYYn7fI3Wkxu6lEMjmv6TQdRCI7p2vkYr-RROSNxhp8BCekHH4j-k8olCh620FHns5GrtDyDM?purpose=inline)
+
+**Message broker — Kafka or Redpanda**
+
+Durable ingestion buffer and event transport
+
+[Deploy ClickHouse on Northflank — Stack Templates — Northflank](https://images.openai.com/static-rsc-4/QfsWEWh_6_MNhTary-f9GRoQhxVFPx4bpwdD2q_EkXoFFoIg5X0wTiJp8rvkG8pNEOguuZNtLQKssaJpr9-kDGs95czZvzCisx0829cj7RiUQYaU91WlUbnWdsm72wmNW0pzvh-QFPsNkPsJ_xV3BUMfEfC4RT2p7x0j7_73_w8?purpose=inline)
+
+**Log database — ClickHouse**
+
+High-volume analytical queries and log storage
+
+[Testing with Go and PostgreSQL: ephemeral DBs (2024) - Michael Stapelberg](https://images.openai.com/static-rsc-4/020dIPNvTO35mCwnGysHl1CUVe1zwuUkwAL_tmxIJ9dYdNivpz_64P9oMx1aTwegA3sWkwBBw2-WVTb70KPLaJczWI4_JHku4_fwNWSwLRG5biF8KvTaYWx2CGYHSv6nVRKRO45LO01enVXfFi4J9lauFUPN1IlBr7pp3HyB8ww?purpose=inline)
+
+**Metadata database — PostgreSQL**
+
+Users, organizations, projects, keys and configuration
+
+[AI-Discovered Flaw: Redis Flaw (CVE-2025-62507) Allows Remote Code Execution via Stack Buffer Overflow](https://images.openai.com/static-rsc-4/jZGzIH4cDTK2e5h3py_wMFHGzPdpqGPTYuMrEvEoVTP0-QcsLraGGaJvtQfvqlWPAewZNtyX3OZgBehPy5CzzUp77TbqAGkQOvehQ7pFDc5xI25FWlwLCFTiW5QoTrQ9Mfln7vwiaeBGbtB_N8p8KWAwgvAgenbchlT-FqmREuI?purpose=inline)
+
+**Cache — Redis**
+
+Rate limits, short-lived cache and coordination
+
+[S3 | mbedded.ninja](https://images.openai.com/static-rsc-4/HPWtjHquy2HLr0XIhRLkqdgj8aPKpYmql5uY2lGUSdCOc-iQo-xrH8bGB8KGjhmVczloIaBb-GO3jiv5iSZj2tLKUD7vF205W4W8OYRTZb6vbSwBHwIKmim-3-33OD0XgvQm3oLqOE4BrmX5lR76WTPdF5gvYjVwjUMNAGhgtxU?purpose=inline)
+
+**Object storage — S3-compatible storage**
+
+Archives, exports and backups
+
+[React Logo, Interactive, JavaScript, Web Development, Library PNG](https://images.openai.com/static-rsc-4/Fl2k_M2MV9G60-G7WybCJohvSsz5vwqQsQppvr32F68EV081GHJtW9RJC9qzUmIyqYoKRib8QukYMDHeoi9S68vPmo6QWCkUSZ04wokMQon4iVyQtTjASZavNLZps_OHoxGIXYHG61QQxMlUTbtbDTcfPlPzUqtZndtSvw9CQCM?purpose=inline)
+
+**Frontend — React / Next.js**
+
+Customer dashboard and onboarding
+
+[Learn How to Develop, Deploy, and Run Your Application with Docker | by Neeraj Kushwaha | Medium](https://images.openai.com/static-rsc-4/vpeCahKUt8HLTzNJcfyZuraqvPe4DYkQcZ6H_bYFxktcjGE9IzKNCy_2wzufjFg1CV4gCPUSKqyNqOP1LsjwqsGi_Ptm9bXovNu4KVQgDh00UrSckl0PXpeQz3Fy185kJss3Wgjsqi7965WWyoiWi3LAsk2u_qRKHUOJ4rIUl0s?purpose=inline)
+
+**Deployment — Docker initially, Kubernetes when justified**
+
+Containerized services and deployment
+
+Why this combination?
+
+- PostgreSQL is excellent for transactional metadata and relationships.
+- ClickHouse is designed for analytical workloads and large datasets.
+- Kafka or Redpanda decouples ingestion from storage.
+- Redis helps with fast, shared rate-limit state and caching.
+- Object storage is economical for longer-term archives.
+
+**Do not store all customer log events in PostgreSQL.** It would make the initial implementation simpler but is not the storage architecture I would choose for this workload.
+
+Also, don't assume that ClickHouse automatically solves search. Its schema, sort keys, indexes, text-search strategy, and query limits need deliberate design and benchmarking.
+
+# **5. The ingestion protocol**
+
+This is your most important public API.
+
+Customers should be able to integrate without knowing anything about your internal infrastructure.
+
+I recommend starting with:
+
+- A native HTTP JSON batch API.
+- A Python SDK.
+- A Node.js SDK.
+- An OpenTelemetry Logs ingestion path in a later integration milestone.
+
+### **Endpoint**
+
+```
+POST /v1/ingest/logs
+Authorization: Bearer ls_ingest_xxxxxxxxx
+Content-Type: application/json
+```
+
+Example request:
+
+```
+{
+  "project": "project_123",
+  "environment": "production",
+  "events": [
+    {
+      "timestamp": "2026-11-30T10:00:00Z",
+      "level": "INFO",
+      "message": "Order created",
+      "service": "order-service",
+      "attributes": {
+        "order_id": "ORD-100",
+        "amount": 500
+      }
+    },
+    {
+      "timestamp": "2026-11-30T10:00:01Z",
+      "level": "ERROR",
+      "message": "Payment failed",
+      "service": "payment-service",
+      "attributes": {
+        "order_id": "ORD-101"
+      }
+    }
+  ]
+}
+```
+
+Notice that the API key identifies the authorized project. The `project` field is not trusted as an authorization decision. Your server must verify that the requested project is allowed for that credential.
+
+A better SDK can hide this project field entirely and use a configured project.
+
+### **Successful response**
+
+```
+{
+  "accepted": true,
+  "batch_id": "batch_123",
+  "accepted_count": 2,
+  "rejected_count": 0
+}
+```
+
+Return HTTP `202 Accepted` after the batch has been durably accepted by the broker.
+
+This is a critical contract:
+
+- `202` means the platform has accepted responsibility for processing the batch.
+- It does not mean every event is already searchable.
+- If the broker cannot durably accept the batch, don't falsely return success.
+- Define how partial batch rejection works, including per-event error details or a clear all-or-nothing validation policy.
+
+### **API error behavior**
+
+| HTTP status | Meaning                               |
+| ----------- | ------------------------------------- |
+| 400         | Invalid request structure             |
+| 401         | Invalid or revoked ingestion key      |
+| 403         | Credential lacks permission           |
+| 413         | Payload too large                     |
+| 422         | Invalid event or field format         |
+| 429         | Customer quota or rate limit exceeded |
+| 503         | Ingestion temporarily unavailable     |
+
+Use a consistent error response:
+
+```
+{
+  "error": {
+    "code": "RATE_LIMIT_EXCEEDED",
+    "message": "Ingestion quota exceeded",
+    "retryable": true
+  },
+  "request_id": "req_123"
+}
+```
+
+Avoid exposing internal exception messages, database details, broker addresses, or credentials.
+
+## **Ingestion reliability contract**
+
+Your SDK should implement:
+
+1. A bounded in-memory queue.
+2. Batch transmission by size and time.
+3. Connection reuse.
+4. Retry with exponential backoff and jitter.
+5. Respect for `Retry-After` on HTTP 429.
+6. Graceful shutdown and bounded flush.
+7. Local queue overflow policy.
+8. Optional encrypted disk buffering for customers who enable it.
+
+For retry safety, include a stable event identifier or batch identifier. Your platform should define its duplicate-handling semantics.
+
+A realistic initial guarantee is **at-least-once delivery from SDK to durable ingestion**, subject to client buffering and network conditions. It is not honest to promise universal exactly-once delivery across SDKs, brokers, workers, and storage.
+
+# **6. The log event data model**
+
+You need a canonical internal event model.
+
+Customer formats will differ, but the platform should normalize the common fields.
+
+I recommend this logical structure:
+
+```
+{
+  "event_id": "evt_01ABC",
+  "tenant_id": "tenant_123",
+  "project_id": "project_456",
+  "environment": "production",
+
+  "timestamp": "2026-11-30T10:00:00Z",
+  "ingested_at": "2026-11-30T10:00:02Z",
+
+  "level": "ERROR",
+  "message": "Payment failed",
+  "service": "payment-service",
+
+  "trace_id": "trace_abc",
+  "span_id": "span_def",
+  "request_id": "req_123",
+
+  "attributes": {
+    "order_id": "ORD-101",
+    "payment_provider": "provider_a"
+  },
+
+  "raw_event": {
+    "severity": "ERROR",
+    "description": "Payment failed",
+    "orderId": "ORD-101"
+  }
+}
+```
+
+### **Rules for normalization**
+
+- `tenant_id` comes from authenticated server context, never from customer JSON.
+- `project_id` comes from authenticated project context.
+- `event_id` should be generated or validated according to your ingestion contract.
+- `timestamp` is the event's claimed occurrence time.
+- `ingested_at` is generated by your platform.
+- `level` should map known severity aliases into a canonical set.
+- Unknown fields should remain available in `attributes`.
+- Preserve the raw record where allowed by the customer's retention and privacy configuration.
+
+Use a canonical severity mapping such as:
+
+| Input aliases         | Canonical value |
+| --------------------- | --------------- |
+| `TRACE`, `FINEST`     | TRACE           |
+| `DEBUG`               | DEBUG           |
+| `INFO`, `INFORMATION` | INFO            |
+| `WARN`, `WARNING`     | WARN            |
+| `ERROR`, `SEVERE`     | ERROR           |
+| `FATAL`, `CRITICAL`   | FATAL           |
+
+Unknown levels should not silently become `INFO`; retain the original value and mark the mapping as unknown.
+
+## **Field mapping configuration**
+
+Your customer dashboard should let users define mappings.
+
+Example:
+
+```
+{
+  "project_id": "project_456",
+  "mapping": {
+    "timestamp": "datetime",
+    "level": "log_type",
+    "message": "description",
+    "service": "application_name"
+  }
+}
+```
+
+The mapping engine should support:
+
+- Top-level and nested JSON paths.
+- Type validation.
+- Default values.
+- Missing-field behavior.
+- Unknown-field preservation.
+- Schema versioning.
+
+Do not make the customer's field mapping a mandatory prerequisite for receiving logs. A sensible default parser should accept structured JSON immediately, with optional mappings for better search.
+
+# **7. ClickHouse storage design**
+
+I would start with a single logical `logs` table, but design it around the queries customers will actually perform.
+
+Typical queries:
+
+- All errors in a project during the last hour.
+- Logs from `payment-service`.
+- Logs matching a phrase.
+- Logs containing `order_id = ORD-101`.
+- All logs associated with a trace ID.
+- Logs within a specific time range.
+
+A conceptual ClickHouse table:
+
+```
+CREATE TABLE logs
+(
+    tenant_id UUID,
+    project_id UUID,
+
+    event_id String,
+    environment LowCardinality(String),
+
+    timestamp DateTime64(3, 'UTC'),
+    ingested_at DateTime64(3, 'UTC'),
+
+    level LowCardinality(String),
+    service LowCardinality(String),
+
+    message String,
+
+    trace_id String,
+    span_id String,
+    request_id String,
+
+    attributes JSON,
+    raw_event String
+)
+ENGINE = MergeTree
+PARTITION BY toYYYYMM(timestamp)
+ORDER BY
+(
+    tenant_id,
+    project_id,
+    timestamp,
+    service,
+    level
+);
+```
+
+This is a starting point, not a final production schema. Validate the `JSON` type against your chosen ClickHouse version and deployment. A `String` containing JSON or a more selective typed-column approach may be better for certain workloads.
+
+### **Why this sort key?**
+
+The common query should constrain:
+
+1. Tenant.
+2. Project.
+3. Time range.
+
+Putting these first helps ClickHouse skip irrelevant data.
+
+### **Important storage rules**
+
+- Do not create a separate table or partition for every customer.
+- Do not use high-cardinality tenant or project IDs as the monthly partition key.
+- Avoid creating a physical column for every customer-specific field.
+- Add materialized columns or indexes for fields that are frequently queried.
+- Benchmark full-text search separately from structured filtering.
+- Set maximum query duration, result size, and scanned data limits.
+
+### **Query example**
+
+```
+SELECT
+    timestamp,
+    level,
+    service,
+    message,
+    attributes
+FROM logs
+WHERE tenant_id = {tenant_id:UUID}
+  AND project_id = {project_id:UUID}
+  AND timestamp >= {start:DateTime64(3)}
+  AND timestamp < {end:DateTime64(3)}
+  AND level = 'ERROR'
+ORDER BY timestamp DESC
+LIMIT 100;
+```
+
+The tenant and project must come from the authenticated server-side context, not arbitrary query parameters.
+
+# **8. PostgreSQL metadata model**
+
+PostgreSQL stores platform metadata, not the bulk of log events.
+
+I would begin with these entities:
+
+**Core metadata relationships**
+
+**users**
+
+**organization_members**
+
+**organizations**
+
+**projects**
+
+**api_keys**
+
+**environments**
+
+**field_mappings**
+
+**alert_rules**
+
+**saved_queries**
+
+**usage_records**
+
+Recommended initial tables:
+
+| Table                  | Important fields                                     |
+| ---------------------- | ---------------------------------------------------- |
+| `users`                | id, email, password_hash, status                     |
+| `organizations`        | id, name, plan_id, status                            |
+| `organization_members` | organization_id, user_id, role                       |
+| `projects`             | id, organization_id, name, status                    |
+| `environments`         | id, project_id, name                                 |
+| `api_keys`             | id, project_id, key_hash, prefix, scopes, revoked_at |
+| `field_mappings`       | id, project_id, version, mapping_json                |
+| `alert_rules`          | id, project_id, condition_json, enabled              |
+| `saved_queries`        | id, project_id, owner_id, query_json                 |
+| `usage_records`        | id, project_id, period, ingested_bytes, event_count  |
+| `audit_events`         | id, organization_id, actor_id, action, created_at    |
+
+Add foreign keys, unique constraints, indexes, and appropriate deletion behavior.
+
+**API keys:** Generate high-entropy random secrets, show the secret once, store only a secure hash for verification, and retain a non-secret prefix for identification. Keep management credentials and ingestion credentials separate.
+
+For a multi-tenant platform, enforce authorization at the service layer and consider PostgreSQL Row-Level Security as an additional defense for metadata access. Do not treat RLS as a replacement for correct application authorization.
+
+# **9. Complete API design**
+
+I would organize your APIs into five groups.
+
+## **A. Authentication and organization APIs**
+
+| Method | Endpoint                             | Purpose                    |
+| ------ | ------------------------------------ | -------------------------- |
+| POST   | `/v1/auth/register`                  | Register account           |
+| POST   | `/v1/auth/login`                     | Login                      |
+| POST   | `/v1/auth/logout`                    | End session                |
+| POST   | `/v1/auth/refresh`                   | Refresh session            |
+| POST   | `/v1/auth/forgot-password`           | Start password recovery    |
+| POST   | `/v1/auth/reset-password`            | Complete password recovery |
+| GET    | `/v1/users/me`                       | Current user               |
+| POST   | `/v1/organizations`                  | Create organization        |
+| GET    | `/v1/organizations`                  | List memberships           |
+| POST   | `/v1/organizations/{id}/invitations` | Invite member              |
+| GET    | `/v1/organizations/{id}/members`     | List members               |
+
+## **B. Project and configuration APIs**
+
+| Method | Endpoint                           | Purpose                 |
+| ------ | ---------------------------------- | ----------------------- |
+| POST   | `/v1/projects`                     | Create project          |
+| GET    | `/v1/projects`                     | List projects           |
+| GET    | `/v1/projects/{id}`                | Project details         |
+| PATCH  | `/v1/projects/{id}`                | Update project          |
+| DELETE | `/v1/projects/{id}`                | Archive/delete project  |
+| POST   | `/v1/projects/{id}/api-keys`       | Create ingestion key    |
+| GET    | `/v1/projects/{id}/api-keys`       | List key metadata       |
+| DELETE | `/v1/api-keys/{id}`                | Revoke key              |
+| POST   | `/v1/projects/{id}/field-mappings` | Create mapping version  |
+| GET    | `/v1/projects/{id}/field-mappings` | Retrieve mappings       |
+| PUT    | `/v1/projects/{id}/retention`      | Update retention policy |
+
+## **C. Ingestion APIs**
+
+| Method | Endpoint                       | Purpose                                   |
+| ------ | ------------------------------ | ----------------------------------------- |
+| POST   | `/v1/ingest/logs`              | Submit log batch                          |
+| GET    | `/v1/ingest/status/{batch_id}` | Optional processing status                |
+| POST   | `/v1/ingest/otlp/v1/logs`      | Future OpenTelemetry-compatible ingestion |
+
+The status endpoint should be optional and backed by bounded, short-lived processing metadata. Do not store one permanent database row per individual event just to report ingestion status.
+
+## **D. Query APIs**
+
+| Method | Endpoint              | Purpose                     |
+| ------ | --------------------- | --------------------------- |
+| POST   | `/v1/logs/search`     | Search logs                 |
+| GET    | `/v1/logs/{event_id}` | Retrieve individual event   |
+| POST   | `/v1/logs/fields`     | Discover available fields   |
+| POST   | `/v1/logs/aggregate`  | Aggregate counts and trends |
+| POST   | `/v1/queries`         | Save a query                |
+| GET    | `/v1/queries`         | List saved queries          |
+| DELETE | `/v1/queries/{id}`    | Delete saved query          |
+
+Example search request:
+
+```
+{
+  "time_range": {
+    "from": "2026-11-30T09:00:00Z",
+    "to": "2026-11-30T10:00:00Z"
+  },
+  "filters": [
+    {
+      "field": "level",
+      "operator": "equals",
+      "value": "ERROR"
+    },
+    {
+      "field": "service",
+      "operator": "equals",
+      "value": "payment-service"
+    }
+  ],
+  "search_text": "payment failed",
+  "sort": "timestamp_desc",
+  "limit": 100
+}
+```
+
+Example response:
+
+```
+{
+  "data": [
+    {
+      "event_id": "evt_123",
+      "timestamp": "2026-11-30T09:55:00Z",
+      "level": "ERROR",
+      "service": "payment-service",
+      "message": "Payment failed",
+      "attributes": {
+        "order_id": "ORD-101"
+      }
+    }
+  ],
+  "pagination": {
+    "next_cursor": "opaque_cursor",
+    "has_more": true
+  }
+}
+```
+
+Use cursor-based pagination, not large offset pagination.
+
+Also impose query limits:
+
+- Maximum time range based on plan.
+- Maximum number of returned records.
+- Maximum query execution time.
+- Maximum concurrent queries per organization.
+- Maximum data scanned per query where practical.
+
+Never accept raw SQL from ordinary customers as your public search API. Give them a constrained query language or structured filter API, and compile it server-side.
+
+## **E. Alert APIs**
+
+| Method | Endpoint                         | Purpose                            |
+| ------ | -------------------------------- | ---------------------------------- |
+| POST   | `/v1/projects/{id}/alerts`       | Create alert                       |
+| GET    | `/v1/projects/{id}/alerts`       | List alerts                        |
+| PATCH  | `/v1/alerts/{id}`                | Update alert                       |
+| DELETE | `/v1/alerts/{id}`                | Delete alert                       |
+| GET    | `/v1/alerts/{id}/history`        | View alert history                 |
+| POST   | `/v1/projects/{id}/destinations` | Configure notification destination |
+
+Start with email and one webhook integration. Add other integrations once the alert engine is reliable.
+
+# **10. The message broker and event processing design**
+
+This is where the distributed-systems engineering becomes interesting.
+
+Your ingestion API should not directly insert every incoming event into ClickHouse.
+
+Instead:
+
+1. Authenticate the ingestion key.
+2. Resolve the tenant and project.
+3. Validate the batch.
+4. Enforce payload and quota limits.
+5. Attach trusted platform metadata.
+6. Publish the batch to the broker.
+7. Wait for the configured durable acknowledgement.
+8. Return `202 Accepted`.
+
+The processing workers then consume the batch independently.
+
+### **Broker message envelope**
+
+I recommend wrapping customer events in a platform-owned envelope:
+
+```
+{
+  "schema_version": 1,
+  "batch_id": "batch_123",
+  "tenant_id": "tenant_123",
+  "project_id": "project_456",
+  "received_at": "2026-11-30T10:00:02Z",
+  "mapping_version": 3,
+  "events": [
+    {
+      "event_id": "evt_123",
+      "timestamp": "2026-11-30T10:00:00Z",
+      "level": "ERROR",
+      "message": "Payment failed"
+    }
+  ]
+}
+```
+
+Do not let the customer control the authoritative tenant or project fields inside this envelope.
+
+### **Partitioning**
+
+A reasonable starting strategy is partitioning by a stable hash of tenant and project identity.
+
+This provides:
+
+- A way to distribute customer traffic.
+- Ordering within a partition.
+- Parallel consumption.
+- Independent worker scaling.
+
+However, there is a trade-off: a very large tenant can become a hot partition.
+
+You should measure traffic and support a routing strategy for high-volume tenants rather than assuming one partition key works forever.
+
+### **Consumer processing**
+
+A worker should follow this sequence:
+
+```
+Consume batch
+    ↓
+Validate envelope
+    ↓
+Load mapping configuration
+    ↓
+Normalize records
+    ↓
+Apply redaction policy
+    ↓
+Enrich trusted metadata
+    ↓
+Write a batch to ClickHouse
+    ↓
+Commit broker offset
+```
+
+**Commit only after the durable storage write succeeds.**
+
+If a worker crashes after writing but before committing, the message can be processed again. This is why the storage path needs duplicate-handling semantics.
+
+### **Failure handling**
+
+| Failure                     | Expected behavior                                           |
+| --------------------------- | ----------------------------------------------------------- |
+| Invalid event               | Reject or route to a controlled quarantine/dead-letter path |
+| ClickHouse unavailable      | Retry with bounded backoff                                  |
+| Worker crashes              | Broker redelivers uncommitted message                       |
+| Duplicate delivery          | Apply documented deduplication strategy                     |
+| Mapping service unavailable | Use safe cached version or pause processing                 |
+| Poison message              | Quarantine after bounded attempts                           |
+| Broker unavailable          | Ingestion returns a retryable failure                       |
+| Queue backlog grows         | Scale consumers and enforce fair quotas                     |
+
+Do not silently discard malformed records. Track rejected and quarantined counts and make them visible to customers.
+
+### **A subtle but important design decision**
+
+I recommend storing the mapping version in each broker message.
+
+Suppose a customer changes their schema mapping while a large backlog is waiting.
+
+Without versioning, old events could unexpectedly be processed with a new mapping. By attaching the mapping version to each batch, you preserve deterministic processing behavior.
+
+# **11. Tenant isolation and security architecture**
+
+This is a hard requirement, not an optional enhancement.
+
+Your platform will hold data from different companies. A cross-tenant data leak would be a serious security incident.
+
+## **Authentication model**
+
+Use separate credentials for different purposes:
+
+| Credential                | Purpose                          |
+| ------------------------- | -------------------------------- |
+| User session              | Access dashboard                 |
+| Management API token      | Manage projects and settings     |
+| Ingestion API key         | Send logs                        |
+| Internal service identity | Service-to-service communication |
+
+An ingestion key should not be allowed to:
+
+- Search logs.
+- List organizations.
+- Create projects.
+- Read other API keys.
+- Change retention policies.
+- Modify organization membership.
+
+Use least-privilege scopes.
+
+## **Request authorization flow**
+
+**Incoming request**
+
+Bearer ingestion key
+
+**Credential verification**
+
+Lookup key prefix → verify secret hash → check revocation
+
+**Resolve principal**
+
+Tenant ID · Project ID · Scopes · Quota plan
+
+**Authorization checks**
+
+Project active? Scope allowed? Quota available?
+
+**Accept or reject ingestion**
+
+The principal is created by your server. It should not be assembled from customer-provided IDs.
+
+## **Other security controls**
+
+Implement these from the beginning:
+
+- HTTPS for all public traffic.
+- Password hashing using a modern password-hashing algorithm.
+- Secure session cookies for the dashboard.
+- MFA support for account owners and administrators.
+- API-key rotation and revocation.
+- Secrets management for internal services.
+- Encryption at rest.
+- Audit events for security-sensitive operations.
+- Network isolation for databases and brokers.
+- Query-level tenant authorization.
+- Input-size limits and JSON-depth limits.
+- Protection against malicious field names and log injection.
+- Rate limits at both IP and customer levels.
+- Customer-controlled retention and deletion.
+- Backups encrypted and access-controlled.
+
+### **Sensitive log data**
+
+Never assume that customer logs are safe just because they are JSON.
+
+They may contain:
+
+- Passwords.
+- Access tokens.
+- Authorization headers.
+- Personal information.
+- Payment information.
+- Session cookies.
+
+Provide default redaction rules for common secret fields and configurable policies.
+
+But redaction must be applied before data reaches long-term storage. If sensitive data is first written to ClickHouse and only hidden in the dashboard, the protection is incomplete.
+
+Also, make clear to customers that they are responsible for choosing which data to send and complying with their applicable privacy obligations.
+
+# **12. Rate limiting, quotas and noisy-neighbor protection**
+
+Your 1,000-customer planning target makes fair resource allocation essential.
+
+A large customer must not consume the entire ingestion capacity.
+
+I would implement several levels of controls:
+
+| Limit               | Example control          |
+| ------------------- | ------------------------ |
+| Requests per second | Ingestion key and tenant |
+| Events per second   | Tenant                   |
+| Bytes per second    | Tenant                   |
+| Maximum batch size  | Request                  |
+| Maximum event size  | Individual event         |
+| Concurrent searches | Organization             |
+| Query time range    | Plan                     |
+| Storage retention   | Project or organization  |
+| Concurrent exports  | Organization             |
+
+The exact limits should be configurable, not hardcoded.
+
+Use Redis or a dedicated distributed quota service for shared rate-limit state. A simple in-process counter will produce inconsistent limits when multiple ingestion instances are running.
+
+### **Backpressure policy**
+
+When a tenant exceeds its limit:
+
+- Return `429 Too Many Requests`.
+- Include `Retry-After` where appropriate.
+- Identify which quota was exceeded.
+- Avoid silently dropping accepted logs.
+- Do not let one tenant consume all available broker capacity.
+
+Your broker and worker capacity also need global protection. Per-tenant limits alone do not protect against a platform-wide traffic spike.
+
+# **13. Retention, deletion and storage lifecycle**
+
+You need a storage lifecycle from day one.
+
+For example, a hypothetical plan could offer:
+
+| Plan       | Searchable retention |
+| ---------- | -------------------- |
+| Free       | 3 days               |
+| Developer  | 7 days               |
+| Business   | 30 days              |
+| Enterprise | Custom               |
+
+These are example product choices, not recommendations based on actual storage cost.
+
+You should implement:
+
+1. Ingestion timestamp tracking.
+2. Project-specific retention metadata.
+3. Expiration and deletion workflows.
+4. ClickHouse partition cleanup.
+5. Object-storage lifecycle policies.
+6. Backup expiration.
+7. Deletion audit records.
+
+**Very important:** A customer deleting a project should not immediately trigger a naive `DELETE` against a massive log table while the customer is waiting for the response.
+
+Instead:
+
+1. Mark the project as pending deletion.
+2. Block new ingestion.
+3. Schedule deletion work.
+4. Remove or expire associated log data.
+5. Remove archives and backups according to the documented deletion policy.
+6. Mark the project deleted when the workflow reaches its required state.
+
+Backups introduce an important complication: data already included in immutable backups may remain until those backups expire. Your deletion policy must explain this honestly.
+
+# **14. Query engine design**
+
+The Query API is a potential bottleneck because it directly affects the customer's experience.
+
+Do not let every dashboard request generate an expensive database scan.
+
+I recommend this query flow:
+
+**Customer query**
+
+**Query API**
+
+Authenticate · Resolve tenant · Validate query
+
+**Query planner**
+
+Resolve fields · Build safe SQL · Apply limits
+
+**Query execution**
+
+ClickHouse · Time filter · Tenant filter
+
+**Result formatter**
+
+Cursor · Event records · Query metadata
+
+The query builder should use an allowlist of:
+
+- Supported fields.
+- Supported operators.
+- Valid data types.
+- Allowed aggregation functions.
+- Maximum result limits.
+
+For example, allow:
+
+```
+level = ERROR
+service = payment-service
+attributes.order_id = ORD-101
+timestamp >= start_time
+message contains "payment failed"
+```
+
+Do not allow arbitrary expressions to be interpolated into SQL.
+
+### **Search performance**
+
+Start with structured filters and time-based search. Add more expensive full-text capabilities after measuring real workloads.
+
+Potential optimizations:
+
+- Sort keys designed around common filters.
+- Appropriate skipping indexes.
+- Materialized columns for frequently queried attributes.
+- Pre-aggregated log counts.
+- Query caching for repeated dashboard requests.
+- Separate resource pools for ingestion writes and user queries.
+- Limits on query concurrency and scanned data.
+
+A useful product feature is to show the customer the approximate time range, filters, result count, and query duration.
+
+# **15. Alerting engine design**
+
+Since this is logs-first, your initial alerting system should support conditions such as:
+
+- More than 100 ERROR events in 5 minutes.
+- More than 20 payment failures in 2 minutes.
+- A particular event name appears.
+- A specific service stops sending logs.
+- A known error message appears repeatedly.
+
+Example customer rule:
+
+```
+{
+  "name": "Payment failure spike",
+  "enabled": true,
+  "window_seconds": 300,
+  "condition": {
+    "field": "level",
+    "operator": "equals",
+    "value": "ERROR"
+  },
+  "threshold": {
+    "operator": "greater_than",
+    "value": 100
+  },
+  "notification": {
+    "destination_id": "destination_123"
+  }
+}
+```
+
+### **Alert processing architecture**
+
+```
+Processed log events
+        |
+        v
+Alert event stream
+        |
+        v
+Window aggregation
+        |
+        v
+Rule evaluation
+        |
+        v
+Alert state manager
+        |
+        v
+Notification queue
+        |
+        v
+Email / Webhook
+```
+
+Use a state machine:
+
+```
+NORMAL
+  |
+  | Condition becomes true
+  v
+PENDING
+  |
+  | Condition remains true
+  v
+FIRING
+  |
+  | Notification delivered
+  v
+NOTIFIED
+  |
+  | Condition becomes false
+  v
+RESOLVED
+```
+
+Track notification attempts, failures, retries, and resolution.
+
+Avoid sending an email for every matching log event. Group events into incidents and apply cooldowns.
+
+For the first version, use fixed or sliding windows with clear semantics. More sophisticated event-time processing and late-event handling can come later.
+
+# **16. Deployment architecture for the medium-scale target**
+
+I would separate the public application from the internal data infrastructure.
+
+[exemONE : NHN Cloud](https://images.openai.com/static-rsc-4/Z_m09kkVjpvchd-XpsRBdoBqRdRrOxN3zSPduXFzx6bGKMj77iZFEDpD4W1ynHWYcx4R1AD6gFsD_qnDsQppjXX3mjc3oFkIy-sFIt6pWNQKMYnV1-gE0sBzZs7hkaJxb8D59oQBy7pM5snjMPfSGPgg4ooZxTykm5pW73M75O0?purpose=inline)
+
+[nhncloud.com](https://www.nhncloud.com/kr/marketplace/management/exemone?utm_source=chatgpt.com)
+
+### **Public-facing components**
+
+- CDN and web frontend.
+- Public API gateway.
+- Authentication endpoints.
+- Ingestion endpoint.
+- Query API.
+
+### **Private components**
+
+- PostgreSQL.
+- Redis.
+- Kafka-compatible broker.
+- ClickHouse.
+- Processing workers.
+- Alert workers.
+- Usage aggregation workers.
+
+Only the gateway and explicitly public endpoints should be exposed to the internet.
+
+### **Initial deployment topology**
+
+| Component         | Initial deployment approach                         |
+| ----------------- | --------------------------------------------------- |
+| Frontend          | CDN/static hosting                                  |
+| Control Plane     | Multiple application instances                      |
+| Ingestion Gateway | Multiple stateless instances                        |
+| Workers           | Horizontally scalable consumer group                |
+| PostgreSQL        | Managed database with backups                       |
+| Redis             | Managed or protected private deployment             |
+| Broker            | Replicated managed or properly clustered deployment |
+| ClickHouse        | Managed service initially, or a tested cluster      |
+| Object storage    | Managed S3-compatible storage                       |
+| Monitoring        | Internal Prometheus/Grafana/OTel stack              |
+
+For your initial development environment, Docker Compose is completely reasonable.
+
+For the hosted SaaS, I would prefer managed stateful infrastructure where your budget permits. Operating PostgreSQL, Kafka, and ClickHouse clusters yourself is a substantial operational burden.
+
+### **Scaling dimensions**
+
+Scale components based on their own bottlenecks:
+
+| Bottleneck             | Scale strategy                                   |
+| ---------------------- | ------------------------------------------------ |
+| High API request rate  | Add ingestion instances                          |
+| Broker lag             | Add processing consumers where partitions permit |
+| Slow normalization     | Add processing workers                           |
+| Slow ClickHouse writes | Increase batching or write capacity              |
+| Slow queries           | Optimize query design and add query capacity     |
+| High metadata load     | Optimize PostgreSQL and cache safely             |
+| Notification backlog   | Scale notification workers                       |
+
+Never scale every service together just because one component is overloaded.
+
+# **17. Reliability and service-level objectives**
+
+A production product needs measurable service objectives.
+
+These are proposed initial targets for design discussions. They must be validated with load tests and operational experience before you advertise them.
+
+| Area                      | Proposed initial objective                        |
+| ------------------------- | ------------------------------------------------- |
+| Public API availability   | 99.9% monthly                                     |
+| Ingestion API latency     | p95 below 300 ms for a bounded batch              |
+| Search latency            | p95 below 2 seconds for standard queries          |
+| Ingestion acknowledgement | Only after durable broker acknowledgement         |
+| Search freshness          | Most accepted events searchable within 30 seconds |
+| Tenant isolation          | No cross-tenant data access                       |
+| Accepted event loss       | Defined and measured through failure testing      |
+
+### **Failure scenarios you must design for**
+
+| Failure                        | Expected behavior                           |
+| ------------------------------ | ------------------------------------------- |
+| One ingestion instance dies    | Load balancer routes to healthy instances   |
+| One worker dies                | Broker redelivers uncommitted work          |
+| Broker becomes unavailable     | Ingestion returns retryable failure         |
+| ClickHouse becomes unavailable | Workers retry; backlog grows                |
+| Redis becomes unavailable      | Apply a defined fail-safe rate-limit policy |
+| PostgreSQL becomes unavailable | Metadata-changing operations fail safely    |
+| Query service overload         | Reject or queue within controlled limits    |
+| Notification provider fails    | Retry without duplicate notification storms |
+| One tenant floods ingestion    | Isolate or throttle that tenant             |
+
+### **The two different availability promises**
+
+You need to distinguish:
+
+**Ingestion availability:** Can a customer successfully submit a log batch?
+
+**Search availability:** Can a customer retrieve logs already accepted by the platform?
+
+These are different service objectives. Your ingestion can be healthy while search is temporarily delayed because processing is behind.
+
+Track the time between `received_at` and `ingested_at` to measure ingestion-to-search freshness.
+
+# **18. Monitoring LogSphere itself**
+
+Your platform is also a distributed system. It needs its own observability.
+
+Monitor these components independently.
+
+| Component           | Critical metrics                                      |
+| ------------------- | ----------------------------------------------------- |
+| Ingestion Gateway   | Request rate, latency, 4xx/5xx, accepted bytes        |
+| Broker              | Consumer lag, disk usage, under-replicated partitions |
+| Workers             | Processing rate, failures, retries, queue age         |
+| ClickHouse          | Insert latency, query latency, merges, disk           |
+| PostgreSQL          | Connections, slow queries, replication lag            |
+| Redis               | Memory, latency, evictions                            |
+| Query API           | Search latency, timeouts, scanned data                |
+| Alert engine        | Evaluation delay, rule failures                       |
+| Notification worker | Delivery success, retry count                         |
+| Object storage      | Upload failures, capacity and request errors          |
+
+Use OpenTelemetry for internal traces, Prometheus for platform metrics, and a protected log backend for platform logs.
+
+There is an important architectural rule:
+
+**Your platform must not depend exclusively on itself to diagnose its own complete outage.**
+
+Keep an independent infrastructure-level monitoring path for critical health checks and alerts.
+
+# **19. Recommended repository structure**
+
+I would use a monorepo initially. It makes shared contracts, SDK development, testing, and local development easier.
+
+```
+logsphere/
+│
+├── apps/
+│   ├── web/
+│   │   ├── src/
+│   │   └── package.json
+│   │
+│   ├── control-plane/
+│   │   ├── app/
+│   │   │   ├── modules/
+│   │   │   │   ├── identity/
+│   │   │   │   ├── organizations/
+│   │   │   │   ├── projects/
+│   │   │   │   ├── api_keys/
+│   │   │   │   ├── configuration/
+│   │   │   │   ├── usage/
+│   │   │   │   └── billing/
+│   │   │   ├── core/
+│   │   │   ├── database/
+│   │   │   └── main.py
+│   │   └── tests/
+│   │
+│   ├── ingestion-api/
+│   │   ├── app/
+│   │   │   ├── authentication/
+│   │   │   ├── validation/
+│   │   │   ├── rate_limiting/
+│   │   │   ├── publishing/
+│   │   │   └── main.py
+│   │   └── tests/
+│   │
+│   ├── processing-worker/
+│   │   ├── app/
+│   │   │   ├── consumers/
+│   │   │   ├── normalization/
+│   │   │   ├── redaction/
+│   │   │   ├── enrichment/
+│   │   │   └── main.py
+│   │   └── tests/
+│   │
+│   ├── query-api/
+│   │   ├── app/
+│   │   │   ├── authorization/
+│   │   │   ├── query_builder/
+│   │   │   ├── execution/
+│   │   │   └── main.py
+│   │   └── tests/
+│   │
+│   ├── alert-worker/
+│   ├── usage-worker/
+│   └── notification-worker/
+│
+├── sdks/
+│   ├── python/
+│   └── nodejs/
+│
+├── packages/
+│   ├── event-contracts/
+│   ├── shared-auth/
+│   ├── shared-observability/
+│   └── shared-testing/
+│
+├── infrastructure/
+│   ├── docker/
+│   ├── compose/
+│   ├── kubernetes/
+│   ├── migrations/
+│   └── monitoring/
+│
+├── docs/
+│   ├── architecture/
+│   ├── api/
+│   ├── event-schemas/
+│   ├── security/
+│   └── runbooks/
+│
+├── scripts/
+├── docker-compose.yml
+├── Makefile
+├── .env.example
+└── README.md
+```
+
+You do not need to create every directory immediately. Create it as the corresponding component is implemented.
+
+# **20. Engineering and testing strategy**
+
+A production platform needs more than unit tests.
+
+I would organize testing into these levels:
+
+| Test level          | What it verifies                                         |
+| ------------------- | -------------------------------------------------------- |
+| Unit                | Normalization, redaction, validation, quota calculations |
+| API integration     | Authentication, project access, request validation       |
+| Broker integration  | Publishing, consumer offsets, retry behavior             |
+| Storage integration | ClickHouse writes, queries, deletion                     |
+| Security            | Cross-tenant access, API-key scopes, injection           |
+| Load                | Throughput, latency, queue growth                        |
+| Failure injection   | Worker crash, broker failure, database failure           |
+| End-to-end          | Customer SDK → dashboard search                          |
+
+### **Essential test cases**
+
+**Test 1: Tenant isolation**
+
+- Create two organizations.
+- Create one project for each.
+- Send logs to both.
+- Authenticate as Organization A.
+- Attempt to query Organization B's logs.
+- Verify access is denied even when the project ID is known.
+
+**Test 2: Duplicate delivery**
+
+- Send a batch.
+- Simulate a worker crash after storage write but before broker offset commit.
+- Allow the broker to redeliver the batch.
+- Verify your documented duplicate-handling behavior.
+
+**Test 3: Backpressure**
+
+- Increase ingestion traffic.
+- Reduce worker capacity.
+- Observe broker lag.
+- Verify ingestion limits and tenant fairness.
+- Restore worker capacity and verify backlog recovery.
+
+**Test 4: Storage outage**
+
+- Stop or isolate ClickHouse.
+- Verify ingestion can continue only while broker capacity and durability permit.
+- Verify workers retry safely.
+- Restore ClickHouse and verify processing catches up.
+
+**Test 5: Malicious logs**
+
+- Submit extremely large events.
+- Submit deeply nested JSON.
+- Submit malformed JSON.
+- Submit strings containing line breaks and misleading log prefixes.
+- Submit fields containing secret-like values.
+- Verify rejection, sanitization, and redaction.
+
+**Test 6: API-key revocation**
+
+- Create an ingestion key.
+- Successfully ingest logs.
+- Revoke the key.
+- Verify subsequent requests are rejected.
+- Verify key rotation doesn't accidentally invalidate unrelated keys.
+
+**Test 7: Search isolation and query abuse**
+
+- Attempt oversized time ranges.
+- Attempt unsupported filter operators.
+- Attempt arbitrary SQL fragments.
+- Attempt excessive pagination.
+- Verify limits and tenant scoping.
+
+# **21. Development roadmap**
+
+This is the implementation sequence I would actually follow.
+
+Do not build the alert engine before the ingestion pipeline works. Do not build advanced dashboards before the query API is reliable.
+
+## **Phase 1 — Foundation**
+
+Build first
+
+**Deliverable: A customer can create a project and receive an ingestion key.**
+
+- Repository and development environment.
+- PostgreSQL schema and migrations.
+- Authentication.
+- Organizations and membership.
+- Projects and environments.
+- API-key generation, verification and revocation.
+- Role and permission model.
+
+**Acceptance:** Two organizations can independently create and manage projects.
+
+## **Phase 2 — Ingestion Engine**
+
+**Deliverable: A customer can reliably send logs.**
+
+- Ingestion API.
+- Batch validation.
+- Tenant resolution.
+- Rate limiting.
+- Broker integration.
+- Event envelope.
+- Python SDK.
+- Retry and failure semantics.
+
+**Acceptance:** A Python application sends a batch and receives a truthful acknowledgement.
+
+## **Phase 3 — Processing and Storage**
+
+**Deliverable: Accepted logs become searchable.**
+
+- Consumer workers.
+- Canonical event schema.
+- Field mapping.
+- Redaction.
+- ClickHouse integration.
+- Batch inserts.
+- Duplicate-handling strategy.
+- Retention and deletion.
+
+**Acceptance:** Customer logs appear in storage with correct tenant isolation.
+
+## **Phase 4 — Query Engine**
+
+**Deliverable: Customers can investigate logs.**
+
+- Search API.
+- Query validation.
+- Structured filters.
+- Time-based search.
+- Cursor pagination.
+- Field discovery.
+- Search limits.
+
+**Acceptance:** Customers can search their own data but cannot access another tenant's records.
+
+## **Phase 5 — Customer Dashboard**
+
+**Deliverable: A usable product.**
+
+- Onboarding.
+- API-key setup.
+- Integration instructions.
+- Project overview.
+- Log Explorer.
+- Event details.
+- Saved searches.
+- Usage dashboard.
+
+**Acceptance:** A developer can sign up, integrate, send logs, and find them without manual infrastructure configuration.
+
+## **Phase 6 — Reliability and Operations**
+
+**Deliverable: A platform that survives realistic failures.**
+
+- Load testing.
+- Broker and worker failure testing.
+- Storage outage recovery.
+- Monitoring.
+- Alerting.
+- Backups and restore tests.
+- Security audit.
+- Deployment automation.
+
+**Acceptance:** The platform meets its measured reliability and isolation requirements under tested failure conditions.
+
+## **Phase 7 — Advanced Features**
+
+**Deliverable: A differentiated SaaS product.**
+
+- Log-based alerting.
+- Email and webhook notifications.
+- OpenTelemetry log ingestion.
+- Node.js SDK.
+- Advanced field mappings.
+- Usage metering.
+- Billing and subscription management.
+- Archive and export features.
+
+**Acceptance:** Customers can manage their logs and operational notifications through the platform.
+
+# **22. The decisions I would lock before implementation**
+
+There are some choices that need deliberate decisions rather than being buried inside code.
+
+| Decision                        | My recommendation                                          |
+| ------------------------------- | ---------------------------------------------------------- |
+| Backend                         | FastAPI modular Control Plane, separate Data Plane workers |
+| Initial SDK                     | Python                                                     |
+| First public ingestion protocol | JSON batch over HTTPS                                      |
+| Future standard protocol        | OpenTelemetry Logs                                         |
+| Event transport                 | Kafka-compatible broker                                    |
+| Log storage                     | ClickHouse                                                 |
+| Metadata                        | PostgreSQL                                                 |
+| Cache/rate limiting             | Redis                                                      |
+| Archive                         | S3-compatible object storage                               |
+| Deployment                      | Managed stateful services where practical                  |
+| Tenant model                    | Shared infrastructure with enforced tenant isolation       |
+| Processing delivery             | At-least-once, idempotent where feasible                   |
+| Search interface                | Structured query API, then richer query language           |
+| First alert channel             | Email and webhook                                          |
+| Initial focus                   | Reliable logs, not all observability features              |
+
+### **Three decisions I would specifically avoid**
+
+**1. Don't make every customer install your own collector stack.**
+
+Your product is supposed to remove that complexity. Give them a lightweight SDK or standard exporter integration.
+
+**2. Don't use one FastAPI application for all data-plane work forever.**
+
+The Control Plane can remain modular, but ingestion, processing, and querying need independent scaling boundaries.
+
+**3. Don't start with Kubernetes, Kafka, ClickHouse, and a dozen services just to feel production-ready.**
+
+Build the architecture with the correct boundaries, but introduce operational complexity as each component becomes necessary. For local development, a Compose environment can simulate the complete system. For the hosted environment, use managed infrastructure where it makes sense.
+
+# **23. Final product acceptance criteria**
+
+This is what I would consider a successful first commercial-quality release.
+
+# **LogSphere — Release 1**
+
+Definition of done
+
+**A customer should be able to:**
+
+- Register and create an organization.
+- Create a project and environment.
+- Generate and revoke ingestion API keys.
+- Copy integration instructions.
+- Install your Python SDK.
+- Send logs from their application.
+- View automatically discovered log fields.
+- Configure field mappings.
+- Search by time, level, service and custom attributes.
+- Open and inspect individual events.
+- View ingestion and storage usage.
+- Configure retention.
+- Configure a basic log alert.
+- Receive an email or webhook notification.
+- Delete a project and initiate data deletion.\
+
+  **The platform must also prove:**
+- No cross-tenant data access.
+- API keys are securely stored and revocable.
+- Ingestion acknowledgements represent durable acceptance.
+- Backpressure and quotas work.
+- Duplicate delivery is handled according to the contract.
+- Failed workers can recover.
+- Storage outages do not cause false success acknowledgements.
+- Backups can be restored.
+- Platform health is independently monitored.
+
+## **My final architectural recommendation**
+
+Build this as a **multi-tenant log ingestion and search platform with a modular Control Plane and an independently scalable Data Plane**.
+
+The strongest engineering parts of this project will not be the login page or the dashboard. They will be:
+
+1. Reliable ingestion under bursty traffic.
+2. Multi-tenant isolation across every layer.
+3. Event processing with retries and duplicate handling.
+4. High-performance, cost-aware log storage and querying.
+5. Fair resource allocation between customers.
+6. Retention, deletion, and data lifecycle management.
+7. Operational resilience when your own infrastructure fails.
+
+Those are the parts that turn a basic logging application into a genuine distributed SaaS platform.
+
+## **What I suggest we do next**
+
+Before writing code, I would create a **detailed implementation specification** for Phase 1 and Phase 2.
+
+That specification should contain:
+
+- Exact service/module responsibilities.
+- Complete PostgreSQL table definitions and relationships.
+- Every API's request and response schemas.
+- API-key generation and verification flow.
+- Broker topic and partition design.
+- Event envelope and versioning rules.
+- Ingestion failure and retry behavior.
+- SDK public interface.
+- Middleware and security requirements.
+- Unit, integration, and acceptance tests.
+- Exact implementation order.
+
+I would make each component independently reviewable, with acceptance tests, so an AI coding tool or developer cannot silently skip important production requirements.
+
+**My recommendation is to start with the Control Plane and ingestion engine—not the dashboard.** Once a customer can securely send a batch and your platform can durably accept it, you have established the foundation of the product.

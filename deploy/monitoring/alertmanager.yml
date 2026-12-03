@@ -1,0 +1,38 @@
+# Template: __ALERT_WEBHOOK_URL__ is replaced from the environment when the container starts
+# (see compose.yaml). Point it at a receiver you operate; secrets are not stored here.
+global:
+  resolve_timeout: 5m
+
+route:
+  receiver: default
+  group_by: [alertname, service, component]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - matchers: [severity="critical"]
+      receiver: oncall
+      group_wait: 10s
+      repeat_interval: 1h
+
+receivers:
+  - name: default
+    webhook_configs:
+      - url: "__ALERT_WEBHOOK_URL__"
+        send_resolved: true
+        max_alerts: 20
+  - name: oncall
+    webhook_configs:
+      - url: "__ALERT_WEBHOOK_URL__"
+        send_resolved: true
+        max_alerts: 20
+
+inhibit_rules:
+  # A dead process explains its own symptoms.
+  - source_matchers: [alertname="LogSphereProcessDown"]
+    target_matchers: [severity="warning"]
+    equal: [component]
+  # A critical alert makes the same alert at warning level noise.
+  - source_matchers: [severity="critical"]
+    target_matchers: [severity="warning"]
+    equal: [alertname, service]

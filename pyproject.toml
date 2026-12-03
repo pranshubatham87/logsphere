@@ -1,0 +1,56 @@
+[project]
+name = "logsphere"
+version = "0.1.0"
+description = "Multi-tenant log ingestion and search platform"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "pydantic>=2.8",
+    "pydantic-settings>=2.4",
+    "structlog>=24.1",
+    "prometheus-client>=0.20",
+    "sqlalchemy[asyncio]>=2.0.30",
+    "aiosqlite>=0.20",
+    "httpx>=0.27",
+    "argon2-cffi>=23.1",
+    "email-validator>=2.2",
+    "alembic>=1.20.1",
+    "cryptography>=50.0.2",
+    "opentelemetry-proto>=1.45.3",
+]
+
+[project.optional-dependencies]
+postgres = ["asyncpg>=0.29"]
+redis = ["redis>=5.0"]
+kafka = ["aiokafka>=0.11"]
+clickhouse = ["clickhouse-connect>=0.8"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.2",
+    "pytest-asyncio>=0.24",
+    "pytest-timeout>=2.3",
+    "asyncpg>=0.29",
+    "redis>=5.0",
+    "aiokafka>=0.11",
+    "clickhouse-connect>=0.8",
+    "fakeredis[lua]>=2.23",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["logsphere", "sdks/python/logsphere_sdk"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+timeout = 60
+addopts = "--import-mode=importlib"
+pythonpath = [".", "sdks/python"]
+markers = ["integration: needs a real external service; skipped when not configured"]
+filterwarnings = ["error::RuntimeWarning"]

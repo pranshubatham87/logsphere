@@ -1,0 +1,444 @@
+# LogSphere full stack. Run from deploy/:
+#   cp .env.example .env   # then replace every CHANGE_ME
+#   podman compose --env-file .env -f compose.yaml build        (or: docker compose ...)
+#   podman compose --env-file .env -f compose.yaml up -d
+#   add  --profile monitoring  for Prometheus, Alertmanager and Grafana.
+#
+# Networks: "backend" is internal (no route to the outside) and holds every data store.
+# "edge" carries only the published API ports, bound to 127.0.0.1 on the host.
+# Single node Kafka/ClickHouse/PostgreSQL: this file gives process isolation and limits, not
+# redundancy. See deploy/README.md for what a production cluster needs on top.
+
+name: logsphere
+
+x-logsphere: &logsphere
+  image: ${LOGSPHERE_IMAGE:-logsphere:local}
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp:size=16m,mode=1777]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 256
+  init: true
+  logging: &logging
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+  environment:
+    LOGSPHERE_ENV: ${LOGSPHERE_ENV:-production}
+    LOGSPHERE_SECRET_KEY: ${LOGSPHERE_SECRET_KEY:?set LOGSPHERE_SECRET_KEY in .env}
+    LOGSPHERE_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}
+    LOGSPHERE_BROKER_BACKEND: kafka
+    LOGSPHERE_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    LOGSPHERE_STORE_BACKEND: clickhouse
+    LOGSPHERE_CLICKHOUSE_URL: http://${CLICKHOUSE_USER:?}:${CLICKHOUSE_PASSWORD:?}@clickhouse:8123/default
+    LOGSPHERE_RATELIMIT_BACKEND: redis
+    LOGSPHERE_REDIS_URL: redis://:${REDIS_PASSWORD:?}@redis:6379/0
+    # Mail. Empty SMTP host means mail is NOT sent (invitations, resets, email alerts).
+    LOGSPHERE_SMTP_HOST: ${LOGSPHERE_SMTP_HOST:-}
+    LOGSPHERE_SMTP_PORT: ${LOGSPHERE_SMTP_PORT:-587}
+    LOGSPHERE_SMTP_USERNAME: ${LOGSPHERE_SMTP_USERNAME:-}
+    LOGSPHERE_SMTP_PASSWORD: ${LOGSPHERE_SMTP_PASSWORD:-}
+    LOGSPHERE_SMTP_FROM: ${LOGSPHERE_SMTP_FROM:-}
+    LOGSPHERE_SMTP_STARTTLS: ${LOGSPHERE_SMTP_STARTTLS:-true}
+    # Base of the links in mail, e.g. https://logs.example.com
+    LOGSPHERE_PUBLIC_BASE_URL: ${LOGSPHERE_PUBLIC_BASE_URL:-}
+    LOGSPHERE_REQUIRE_MFA_FOR_ADMINS: ${LOGSPHERE_REQUIRE_MFA_FOR_ADMINS:-false}
+    LOGSPHERE_REQUIRE_EMAIL_VERIFICATION: ${LOGSPHERE_REQUIRE_EMAIL_VERIFICATION:-false}
+    # uvicorn trusts X-Forwarded-* only from these addresses: the proxy below.
+    FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-172.28.10.2}
+  networks: [backend]
+
+services:
+  postgres:
+    image: docker.io/library/postgres:16.10-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: ${POSTGRES_DB:?}
+    command: ["postgres", "-c", "shared_buffers=128MB", "-c", "max_connections=100", "-c", "log_min_duration_statement=1000"]
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    healthcheck:
+      # pg_isready ships in the image.
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB -h 127.0.0.1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 200
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID, FOWNER, DAC_OVERRIDE]
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+    networks: [backend]
+
+  redis:
+    image: docker.io/library/redis:7.4.5-alpine
+    restart: unless-stopped
+    # Not root: with all capabilities dropped the image's own chown/gosu step cannot run.
+    user: redis
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?}
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?}
+    # AOF keeps counters across a restart. noeviction: evicting a limiter key would
+    # silently refill its bucket.
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --appendonly yes --maxmemory 128mb --maxmemory-policy noeviction"]
+    volumes: [redis-data:/data]
+    healthcheck:
+      # redis-cli ships in the image; REDISCLI_AUTH supplies the password.
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    mem_limit: 192m
+    cpus: 0.5
+    pids_limit: 100
+    read_only: true
+    tmpfs: [/tmp:size=8m]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+    networks: [backend]
+
+  kafka:
+    # Single-node KRaft broker.
+    image: docker.io/apache/kafka:3.9.1
+    restart: unless-stopped
+    environment:
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # The default 128 MB dedupe buffer crashed a 200 MB heap at startup (verified).
+      KAFKA_LOG_CLEANER_DEDUPE_BUFFER_SIZE: "8388608"
+      KAFKA_MESSAGE_MAX_BYTES: "2097152"
+    volumes: [kafka-data:/var/lib/kafka/data]
+    healthcheck:
+      # The Kafka scripts ship in the image; this is a protocol round trip, not a port check.
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 20s
+      timeout: 15s
+      retries: 6
+      start_period: 40s
+    mem_limit: 1g
+    cpus: 1.5
+    pids_limit: 500
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+    networks: [backend]
+
+  kafka-topics:
+    # One-shot: creates the topics the adapter expects (it never creates or checks them).
+    # replication-factor 1 and no min.insync.replicas only because this is ONE broker.
+    # On a real cluster use replication 3, min.insync.replicas 2.
+    image: docker.io/apache/kafka:3.9.1
+    restart: "no"
+    depends_on:
+      kafka: {condition: service_healthy}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        T=/opt/kafka/bin/kafka-topics.sh
+        B=kafka:9092
+        $$T --bootstrap-server $$B --create --if-not-exists --topic logs.ingest --partitions 8 --replication-factor 1 --config max.message.bytes=2097152 --config retention.ms=604800000 --config cleanup.policy=delete --config unclean.leader.election.enable=false
+        $$T --bootstrap-server $$B --create --if-not-exists --topic logs.ingest.dlq --partitions 1 --replication-factor 1 --config max.message.bytes=2097152 --config retention.ms=1209600000
+    mem_limit: 384m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: [backend]
+
+  clickhouse:
+    image: docker.io/clickhouse/clickhouse-server:25.8.9
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:?}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "0"
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./clickhouse/limits.xml:/etc/clickhouse-server/config.d/limits.xml:ro
+    ulimits:
+      nofile: {soft: 262144, hard: 262144}
+    healthcheck:
+      # wget ships in the image; /ping answers only when the HTTP interface is up.
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:8123/ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    mem_limit: 1536m
+    cpus: 2.0
+    pids_limit: 1000
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID, SYS_NICE]
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+    networks: [backend]
+
+  init-db:
+    <<: *logsphere
+    restart: "no"
+    command: ["init-db"]
+    depends_on:
+      postgres: {condition: service_healthy}
+    mem_limit: 256m
+    cpus: 0.5
+
+  control-plane:
+    <<: *logsphere
+    command: ["control-plane", "--host", "0.0.0.0", "--port", "8000"]
+    depends_on:
+      init-db: {condition: service_completed_successfully}
+    ports: ["127.0.0.1:${CONTROL_PLANE_PORT:-8000}:8000"]
+    healthcheck:
+      # python is in the image; curl and wget are not.
+      test: ["CMD", "python", "-c", "import sys,urllib.request as u; sys.exit(0 if u.urlopen('http://127.0.0.1:8000/health/ready', timeout=4).status == 200 else 1)"]
+      interval: 15s
+      timeout: 6s
+      retries: 4
+      start_period: 20s
+    mem_limit: 384m
+    cpus: 1.0
+    networks: [backend, edge]
+
+  ingestion:
+    <<: *logsphere
+    command: ["ingestion", "--host", "0.0.0.0", "--port", "8001"]
+    depends_on:
+      init-db: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+      kafka-topics: {condition: service_completed_successfully}
+    ports: ["127.0.0.1:${INGESTION_PORT:-8001}:8001"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys,urllib.request as u; sys.exit(0 if u.urlopen('http://127.0.0.1:8001/health/ready', timeout=4).status == 200 else 1)"]
+      interval: 15s
+      timeout: 6s
+      retries: 4
+      start_period: 20s
+    mem_limit: 512m
+    cpus: 1.5
+    networks: [backend, edge]
+
+  query:
+    <<: *logsphere
+    command: ["query", "--host", "0.0.0.0", "--port", "8002"]
+    depends_on:
+      init-db: {condition: service_completed_successfully}
+      clickhouse: {condition: service_healthy}
+    ports: ["127.0.0.1:${QUERY_PORT:-8002}:8002"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys,urllib.request as u; sys.exit(0 if u.urlopen('http://127.0.0.1:8002/health/ready', timeout=4).status == 200 else 1)"]
+      interval: 15s
+      timeout: 6s
+      retries: 4
+      start_period: 20s
+    mem_limit: 512m
+    cpus: 1.0
+    networks: [backend, edge]
+
+  alerting:
+    <<: *logsphere
+    command: ["alerting", "--host", "0.0.0.0", "--port", "8003"]
+    depends_on:
+      init-db: {condition: service_completed_successfully}
+      clickhouse: {condition: service_healthy}
+    ports: ["127.0.0.1:${ALERTING_PORT:-8003}:8003"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys,urllib.request as u; sys.exit(0 if u.urlopen('http://127.0.0.1:8003/health/ready', timeout=4).status == 200 else 1)"]
+      interval: 15s
+      timeout: 6s
+      retries: 4
+      start_period: 20s
+    mem_limit: 384m
+    cpus: 1.0
+    # edge has a route out: "send test notification" calls webhooks and SMTP from this process.
+    networks: [backend, edge]
+
+  worker:
+    <<: *logsphere
+    command: ["worker", "--host", "0.0.0.0", "--metrics-port", "9100"]
+    depends_on:
+      init-db: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+      kafka-topics: {condition: service_completed_successfully}
+      clickhouse: {condition: service_healthy}
+    # The notification sender runs here: it needs a route to webhook receivers and the SMTP
+    # server. "egress" carries nothing else (no published ports, no data stores on it).
+    networks: [backend, egress]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys,urllib.request as u; sys.exit(0 if u.urlopen('http://127.0.0.1:9100/metrics', timeout=4).status == 200 else 1)"]
+      interval: 15s
+      timeout: 6s
+      retries: 4
+      start_period: 20s
+    mem_limit: 512m
+    cpus: 1.5
+
+  proxy:
+    # Serves web/dist and proxies /control, /query, /alerts (prefix stripped). Build the
+    # dashboard first:  cd web && npm ci && npm run build
+    image: docker.io/nginxinc/nginx-unprivileged:1.27.5-alpine
+    restart: unless-stopped
+    depends_on:
+      control-plane: {condition: service_healthy}
+      query: {condition: service_healthy}
+      alerting: {condition: service_healthy}
+    volumes:
+      - ./proxy/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./proxy/proxy-common.inc:/etc/nginx/conf.d/proxy-common.inc:ro
+      - ../web/dist:/usr/share/nginx/html:ro
+    ports: ["127.0.0.1:${PROXY_PORT:-8080}:8080"]
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+    mem_limit: 64m
+    cpus: 0.5
+    pids_limit: 64
+    read_only: true
+    tmpfs: [/tmp:size=16m]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+    networks:
+      edge:
+        ipv4_address: 172.28.10.2
+      backend: {}
+
+  prometheus:
+    profiles: [monitoring]
+    image: docker.io/prom/prometheus:v3.5.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/rules:/etc/prometheus/rules:ro
+      - prometheus-data:/prometheus
+    ports: ["127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"]
+    healthcheck:
+      # busybox wget is in the prom image.
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:9090/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+    mem_limit: 512m
+    cpus: 1.0
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+    networks: [backend, edge]
+
+  node-exporter:
+    profiles: [monitoring]
+    image: docker.io/prom/node-exporter:v1.9.1
+    restart: unless-stopped
+    command: ["--path.rootfs=/host", "--collector.disable-defaults", "--collector.filesystem", "--collector.meminfo", "--collector.cpu", "--collector.loadavg"]
+    volumes: ["/:/host:ro,rslave"]
+    healthcheck:
+      # The image is busybox-based and has wget.
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:9100/metrics"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    mem_limit: 64m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+    networks: [backend]
+
+  alertmanager:
+    profiles: [monitoring]
+    image: docker.io/prom/alertmanager:v0.27.0
+    restart: unless-stopped
+    environment:
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:?}
+    entrypoint: ["/bin/sh", "-c"]
+    # Alertmanager does not expand environment variables; the URL is substituted into a file
+    # on tmpfs at start, so no secret is stored in the repository or the image.
+    command:
+      - |
+        URL=$$(printf %s "$$ALERT_WEBHOOK_URL" | sed 's/[&|]/\\&/g')
+        sed "s|__ALERT_WEBHOOK_URL__|$$URL|g" /etc/alertmanager/alertmanager.yml.tpl > /tmp/alertmanager.yml
+        exec /bin/alertmanager --config.file=/tmp/alertmanager.yml --storage.path=/alertmanager
+    volumes:
+      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml.tpl:ro
+      - alertmanager-data:/alertmanager
+    healthcheck:
+      test: ["CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://127.0.0.1:9093/-/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+    mem_limit: 128m
+    tmpfs: [/tmp:size=4m]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+    networks: [backend]
+
+  grafana:
+    profiles: [monitoring]
+    image: docker.io/grafana/grafana:12.2.0
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana-dashboards:ro
+    ports: ["127.0.0.1:${GRAFANA_PORT:-3000}:3000"]
+    depends_on:
+      prometheus: {condition: service_healthy}
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:3000/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+      start_period: 20s
+    mem_limit: 384m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    logging: *logging
+    networks: [backend, edge]
+
+networks:
+  backend:
+    internal: true
+  edge:
+    ipam:
+      config: [{subnet: 172.28.10.0/24}]
+  # Outbound-only for the worker (webhooks, SMTP). Nothing is published on it.
+  egress: {}
+
+volumes:
+  postgres-data:
+  redis-data:
+  kafka-data:
+  clickhouse-data:
+  prometheus-data:
+  alertmanager-data:
+  grafana-data:
