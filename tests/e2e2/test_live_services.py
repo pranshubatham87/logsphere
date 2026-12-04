@@ -26,7 +26,9 @@ from tests.e2e2.stack import (
     Account,
     assert_clean_output,
     ingest_raw,
+    restart_if_dead,
     search_count,
+    set_plan,
     totp_code,
     wait_for,
 )
@@ -523,6 +525,9 @@ def test_b_usage_and_search_stay_exact_when_the_worker_process_is_killed(live):
     http = clients(live)
     try:
         account = Account(http["control-plane"], "kill")
+        # The flood below is 83 requests in a burst. The free plan allows about 80, so a fast
+        # machine would (correctly) get 429; the point of this test is the worker kill, not quotas.
+        set_plan(processes, account.org_id)
         query, ingestion = http["query"], http["ingestion"]
 
         def usage() -> dict:
@@ -582,6 +587,57 @@ def test_b_usage_and_search_stay_exact_when_the_worker_process_is_killed(live):
         assert processes.dead() == {}
     finally:
         close_all(http)
+        # This test kills the worker on purpose. If it fails before restarting it, every later
+        # test in the module would time out waiting for a dead worker and hide the real cause.
+        restart_if_dead(processes, "worker")
+
+
+@pytest.mark.timeout(120)
+def test_b2_a_burst_over_the_free_plan_is_refused_and_a_larger_plan_accepts_it(live):
+    """Why test B needs set_plan: the per-key request budget is a token bucket (free plan: about
+    80 in a burst), so how many requests a test may send in a hurry depends on its plan, not on
+    luck. CI is fast enough to hit the limit; a slow laptop is not."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    processes = live.processes
+    http = clients(live)
+    try:
+        account = Account(http["control-plane"], "burst")
+        ingestion_url = live.url("ingestion")
+
+        def burst(count: int) -> list[int]:
+            def one(i: int) -> int:
+                with httpx.Client(base_url=ingestion_url, trust_env=False, timeout=20) as client:
+                    return ingest_raw(client, account.key, [{"message": f"burst {i}", "event_id": f"b-{uuid.uuid4().hex}"}]).status_code
+
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                return list(pool.map(one, range(count)))
+
+        free = burst(200)
+        assert 429 in free, "200 requests in a burst must exhaust the free plan's per-key budget"
+        assert set(free) <= {202, 429}, set(free)
+
+        set_plan(processes, account.org_id)
+        upgraded = burst(200)
+        assert upgraded == [202] * 200, sorted(set(upgraded))
+    finally:
+        close_all(http)
+
+
+@pytest.mark.timeout(120)
+def test_b3_a_dead_worker_is_brought_back_so_one_failure_cannot_cascade(live):
+    """In CI, test B failed after killing the worker; the tests after it then timed out waiting
+    for a worker that was never restarted. The cleanup helper must undo that."""
+    processes = live.processes
+    processes.running["worker"].kill()
+    processes.running["worker"].wait(10)
+    assert "worker" in processes.dead()
+
+    restart_if_dead(processes, "worker")
+
+    assert processes.dead() == {}
+    restart_if_dead(processes, "worker")  # and it does nothing when the worker is healthy
+    assert processes.dead() == {}
 
 
 # ---------------------------------------------------------------------------------------------

@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import os
 import signal
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -187,6 +188,34 @@ class Account:
             201,
         ).json()
         return project, key["key"], key["id"]
+
+
+def set_plan(processes: Processes, org_id: str, plan: str = "enterprise") -> None:
+    """Move an organization to another plan directly in the metadata database.
+
+    There is deliberately no customer API for this. Tests that send a burst of requests need
+    it: the free plan allows only about 80 requests in a burst, so on a fast machine the
+    product correctly answers 429 and the outcome would depend on how quickly the test runs.
+    """
+    connection = sqlite3.connect(processes.metadata_db, timeout=10)
+    try:
+        # Ids are stored without dashes by SQLAlchemy's Uuid type; accept either spelling.
+        updated = connection.execute(
+            "UPDATE organizations SET plan_id = ? WHERE id IN (?, ?)",
+            (plan, org_id.replace("-", ""), org_id),
+        ).rowcount
+        connection.commit()
+    finally:
+        connection.close()
+    assert updated == 1, f"expected to change one organization, changed {updated}"
+
+
+def restart_if_dead(processes: Processes, name: str) -> None:
+    """Bring a process back if a test left it dead, so one failure cannot cascade into the rest."""
+    process = processes.running.get(name)
+    if process is None or process.poll() is not None:
+        processes.start(name)
+        processes.wait_ready(name)
 
 
 def search_count(query: httpx.Client, account: Account, project_id: str | None = None, **body) -> int:
